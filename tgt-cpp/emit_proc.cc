@@ -117,6 +117,45 @@ struct ProcEmitGlobal {
     }
 };
 
+// Emit C++ statements to write the double `v` to a real variable or array word
+static void emit_real_write(std::ostringstream& os, const std::string& ind,
+                            const DesignIR& ir, const ConeOpt& opt, int32_t sid,
+                            const std::string& idx_v, const std::string& v, bool bypass_cassign) {
+    const SignalInfo& si = ir.sigs[sid];
+    if (si.is_array) {
+        if (!si.word_nex_ids.empty()) {
+            os << ind << "  if (!" << idx_v << ".has_xz()) {\n";
+            os << ind << "    switch (ivl_rt::vec4_to_index(" << idx_v << ")) {\n";
+            for (size_t k = 0; k < si.word_nex_ids.size(); ++k) {
+                int32_t wn = si.word_nex_ids[k];
+                if (wn < 0 || ir.nexuses[wn].is_const || ir.nexuses[wn].is_dead) continue;
+                os << ind << "    case " << k << ": set_n" << wn << "(" << v << "); break;\n";
+            }
+            os << ind << "    default: break;\n";
+            os << ind << "    }\n";
+            os << ind << "  }\n";
+        } else {
+            os << ind << "  uint64_t _iu = ivl_rt::vec4_to_index(" << idx_v << ");\n";
+            os << ind << "  if (!" << idx_v << ".has_xz() && _iu < " << si.array_count << "ULL) {\n";
+            os << ind << "    " << arr_wt_expr(ir, si) << "[_iu] = " << v << ";\n";
+            if (!si.is_auto) {
+                for (int32_t tid : opt.arr_comb_fanout[sid]) {
+                    os << ind << "    mark_comb_dirty(" << tid << ");\n";
+                }
+            }
+            os << ind << "  }\n";
+        }
+    } else if (si.is_auto) {
+        os << ind << "  wt_S" << ir.scopes[si.scope_id].auto_root_id << "->v_" << sid << " = " << v << ";\n";
+    } else if (si.nex_id >= 0 && !ir.nexuses[si.nex_id].is_const) {
+        if (ir.nexuses[si.nex_id].is_cassigned && !bypass_cassign) {
+            os << ind << "  if (!ca_active_" << si.nex_id << ") set_n" << si.nex_id << "(" << v << ");\n";
+        } else {
+            os << ind << "  set_n" << si.nex_id << "(" << v << ");\n";
+        }
+    }
+}
+
 // Emit a Vec4<W> expression for reading a single lval (used for compound assignments +=, -=, etc.)
 static std::string emit_lval_read(const DesignIR& ir, ivl_lval_t lv,
                                   const std::string& idx_var, const std::string& off_var,
@@ -163,6 +202,13 @@ static std::string emit_lval_read(const DesignIR& ir, ivl_lval_t lv,
            off_var + ", " + (osgn ? "true" : "false") + "), " + off_var + ".has_xz())";
 }
 
+static void emit_sig_write(std::ostringstream& os, const std::string& ind,
+                           const DesignIR& ir, const ConeOpt& opt,
+                           ivl_signal_t sig, unsigned w, ivl_expr_t part_ex, bool bool_lval,
+                           const std::string& val_expr,
+                           const std::string& idx_var, const std::string& off_var,
+                           const std::string& self_prefix, bool bypass_cassign);
+
 // Emit C++ statements to write `val_expr` (of type Vec4<w>) to a single lval `lv`
 static void emit_lval_write(std::ostringstream& os, const std::string& ind,
                             const DesignIR& ir, const ConeOpt& opt,
@@ -171,13 +217,22 @@ static void emit_lval_write(std::ostringstream& os, const std::string& ind,
                             const std::string& self_prefix, bool bypass_cassign = false) {
     ivl_signal_t sig = ivl_lval_sig(lv);
     if (!sig) return;
+    emit_sig_write(os, ind, ir, opt, sig, ivl_lval_width(lv), ivl_lval_part_off(lv),
+                   ivl_lval_data_type(lv) == IVL_VT_BOOL, val_expr, idx_var, off_var,
+                   self_prefix, bypass_cassign);
+}
+
+static void emit_sig_write(std::ostringstream& os, const std::string& ind,
+                           const DesignIR& ir, const ConeOpt& opt,
+                           ivl_signal_t sig, unsigned w, ivl_expr_t part_ex, bool bool_lval,
+                           const std::string& val_expr,
+                           const std::string& idx_var, const std::string& off_var,
+                           const std::string& self_prefix, bool bypass_cassign) {
     int32_t sid = ir.sig_id_of(sig);
     const SignalInfo& si = ir.sigs[sid];
-    unsigned w = ivl_lval_width(lv);
-    ivl_expr_t part_ex = ivl_lval_part_off(lv);
 
     std::string v = val_expr;
-    if (ivl_lval_data_type(lv) == IVL_VT_BOOL || si.is_bool) {
+    if (bool_lval || si.is_bool) {
         v = "(" + v + ").cast_bool()";
     }
 
@@ -499,6 +554,9 @@ static void emit_format_call(std::ostringstream& os, const std::string& ind,
     os << ind << "}\n";
 }
 
+// The optimizer results, for function copy-out code emitted from expressions.
+static const ConeOpt* copy_out_opt = nullptr;
+
 // Forward declaration for non-suspending statement emitter
 static void emit_nonsuspend_stmt(std::ostringstream& os, const std::string& ind,
                                  ProcEmitGlobal& g, ivl_statement_t st,
@@ -573,38 +631,7 @@ static void emit_stmt_assign(std::ostringstream& os, const std::string& ind,
             if (fmode == FinishMode::TIER1_RET) os << "st.pc = 0xFFFFFFFFU; return; }\n";
             else os << "return; }\n";
         }
-        if (si.is_array) {
-            if (!si.word_nex_ids.empty()) {
-                os << ind << "  if (!" << idx_v << ".has_xz()) {\n";
-                os << ind << "    switch (ivl_rt::vec4_to_index(" << idx_v << ")) {\n";
-                for (size_t k = 0; k < si.word_nex_ids.size(); ++k) {
-                    int32_t wn = si.word_nex_ids[k];
-                    if (wn < 0 || ir.nexuses[wn].is_const || ir.nexuses[wn].is_dead) continue;
-                    os << ind << "    case " << k << ": set_n" << wn << "(_rv); break;\n";
-                }
-                os << ind << "    default: break;\n";
-                os << ind << "    }\n";
-                os << ind << "  }\n";
-            } else {
-                os << ind << "  uint64_t _iu = ivl_rt::vec4_to_index(" << idx_v << ");\n";
-                os << ind << "  if (!" << idx_v << ".has_xz() && _iu < " << si.array_count << "ULL) {\n";
-                os << ind << "    " << arr_wt_expr(ir, si) << "[_iu] = _rv;\n";
-                if (!si.is_auto) {
-                    for (int32_t tid : g.opt.arr_comb_fanout[sid]) {
-                        os << ind << "    mark_comb_dirty(" << tid << ");\n";
-                    }
-                }
-                os << ind << "  }\n";
-            }
-        } else if (si.is_auto) {
-            os << ind << "  wt_S" << ir.scopes[si.scope_id].auto_root_id << "->v_" << sid << " = _rv;\n";
-        } else if (si.nex_id >= 0 && !ir.nexuses[si.nex_id].is_const) {
-            if (ir.nexuses[si.nex_id].is_cassigned && !bypass_cassign) {
-                os << ind << "  if (!ca_active_" << si.nex_id << ") set_n" << si.nex_id << "(_rv);\n";
-            } else {
-                os << ind << "  set_n" << si.nex_id << "(_rv);\n";
-            }
-        }
+        emit_real_write(os, ind, ir, g.opt, sid, idx_v, "_rv", bypass_cassign);
         os << ind << "}\n";
         return;
     }
@@ -2042,7 +2069,34 @@ void SmBuilder::emit_stmt(ivl_statement_t st, int32_t cur_scope_id, int inline_d
 
 } // namespace
 
+std::string emit_ufunc_copy_out(const DesignIR& ir, ivl_expr_t actual, ivl_signal_t port,
+                                const std::string& val, int32_t cur_scope_id,
+                                int32_t cur_func_scope) {
+    ivl_signal_t sig = ivl_expr_signal(actual);
+    int32_t sid = ir.sig_id_of(sig);
+    const SignalInfo& si = ir.sigs[sid];
+    std::ostringstream os;
+    os << "{ ";
+    // The word index is evaluated after the function has returned.
+    if (si.is_array) {
+        os << "auto _ci = " << emit_expr_vec4(ir, ivl_expr_oper1(actual), cur_scope_id, cur_func_scope) << ";\n";
+    }
+    if (ivl_signal_data_type(port) == IVL_VT_REAL) {
+        emit_real_write(os, "", ir, *copy_out_opt, sid, "_ci", val, false);
+    } else {
+        std::string v = val;
+        if (ivl_signal_width(port) != si.width) {
+            v = std::string(ivl_signal_signed(port) ? "ivl_rt::pad_s<" : "ivl_rt::pad_u<") +
+                std::to_string(si.width) + ">(" + val + ")";
+        }
+        emit_sig_write(os, "", ir, *copy_out_opt, sig, si.width, nullptr, false, v, "_ci", "", "", false);
+    }
+    os << "} ";
+    return os.str();
+}
+
 void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt& opt) {
+    copy_out_opt = &opt;
     ProcEmitGlobal g(ir, opt);
 
     // Track per-process Tier-0 armed flag + monitor state
@@ -2114,7 +2168,11 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
         for (unsigned i = 1; i < np; ++i) {
             if (i > 1) func_buf << ", ";
             ivl_signal_t p = ivl_scope_port(fsc, i);
-            func_buf << ((ivl_signal_data_type(p) == IVL_VT_REAL) ? "double" : ("const " + vec4_type(ivl_signal_width(p)) + "&"));
+            std::string atype = (ivl_signal_data_type(p) == IVL_VT_REAL) ? "double" : vec4_type(ivl_signal_width(p));
+            ivl_signal_port_t dir = ivl_signal_port(p);
+            if (dir == IVL_SIP_OUTPUT || dir == IVL_SIP_INOUT) atype += "&";
+            else if (atype != "double") atype = "const " + atype + "&";
+            func_buf << atype;
             func_buf << " _arg" << i;
         }
         func_buf << ") {\n";
@@ -2126,7 +2184,7 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
         for (unsigned i = 1; i < np; ++i) {
             ivl_signal_t p = ivl_scope_port(fsc, i);
             int32_t psid = ir.sig_id_of(p);
-            if (psid < 0) continue;
+            if (psid < 0 || ivl_signal_port(p) == IVL_SIP_OUTPUT) continue;
             const SignalInfo& psi = ir.sigs[psid];
             std::string aval = "_arg" + std::to_string(i);
             if (!psi.is_real && psi.is_bool) aval = "(" + aval + ").cast_bool()";
@@ -2144,6 +2202,12 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
             func_buf << "    auto _ret = " << sig_read_expr(ir, ret_sid, fsid) << ";\n";
         } else {
             func_buf << "    " << rtype << " _ret{};\n";
+        }
+        for (unsigned i = 1; i < np; ++i) {
+            ivl_signal_t p = ivl_scope_port(fsc, i);
+            ivl_signal_port_t dir = ivl_signal_port(p);
+            if (dir != IVL_SIP_OUTPUT && dir != IVL_SIP_INOUT) continue;
+            func_buf << "    _arg" << i << " = " << sig_read_expr(ir, ir.sig_id_of(p), fsid) << ";\n";
         }
         if (is_auto && auto_root == fsid) {
             func_buf << "    leave_S" << fsid << "();\n";

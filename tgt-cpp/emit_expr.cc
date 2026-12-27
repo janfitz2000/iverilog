@@ -205,30 +205,50 @@ static void order_binary(Sequence& seq, ivl_expr_t ex, std::string& lv, std::str
     }
 }
 
-// Emit a user function call, evaluating the arguments left to right.
+// Emit a user function call, evaluating the arguments left to right. Output
+// and inout formals are passed by reference to a temporary, which is copied to
+// the actual argument when the function returns, in port order.
 static std::string emit_ufunc_call(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_id, int32_t cur_func_scope) {
     ivl_scope_t def = ivl_expr_def(ex);
     unsigned np = ivl_expr_parms(ex);
     std::vector<ivl_expr_t> ops;
-    std::vector<std::string> args;
+    std::vector<std::string> args(np);
+    std::vector<unsigned> outs;
     for (unsigned i = 0; i < np; ++i) {
         ivl_signal_t port = ivl_scope_port(def, i + 1);
         ivl_expr_t arg = ivl_expr_parm(ex, i);
+        ivl_signal_port_t dir = ivl_signal_port(port);
+        if (dir == IVL_SIP_OUTPUT || dir == IVL_SIP_INOUT) outs.push_back(i);
+        if (dir == IVL_SIP_OUTPUT) continue;  // the actual is not read
         ops.push_back(arg);
         if (ivl_signal_data_type(port) == IVL_VT_REAL) {
-            args.push_back(emit_expr_real(ir, arg, cur_scope_id, cur_func_scope));
+            args[i] = emit_expr_real(ir, arg, cur_scope_id, cur_func_scope);
         } else {
             std::string av = emit_expr_vec4(ir, arg, cur_scope_id, cur_func_scope);
-            args.push_back(pad_expr(av, ivl_expr_width(arg), ivl_signal_width(port), ivl_expr_signed(arg) != 0));
+            args[i] = pad_expr(av, ivl_expr_width(arg), ivl_signal_width(port), ivl_expr_signed(arg) != 0);
         }
     }
     Sequence seq;
     if (needs_ordering(ops)) {
-        for (std::string& a : args) a = seq.bind(a);
+        for (std::string& a : args) {
+            if (!a.empty()) a = seq.bind(a);
+        }
+    }
+    std::string copy_out;
+    for (unsigned i : outs) {
+        ivl_signal_t port = ivl_scope_port(def, i + 1);
+        std::string type = (ivl_signal_data_type(port) == IVL_VT_REAL) ? "double" : vec4_type(ivl_signal_width(port));
+        std::string init = args[i].empty() ? type + "{}" : args[i];
+        args[i] = seq.bind(init);
+        copy_out += emit_ufunc_copy_out(ir, ivl_expr_parm(ex, i), port, args[i], cur_scope_id, cur_func_scope);
     }
     std::string call = "fn_S" + std::to_string(ir.scope_id_of(def)) + "(";
     for (unsigned i = 0; i < np; ++i) call += (i ? ", " : "") + args[i];
-    return seq.wrap(call + ")");
+    call += ")";
+    if (outs.empty()) return seq.wrap(call);
+    // Nothing is copied out if the function called $finish.
+    return "([&]() { " + seq.pre + "auto _ret = " + call + "; if (__builtin_expect(!sched.proc_abort, 1)) { " +
+           copy_out + "} return _ret; })()";
 }
 
 std::string emit_expr_real(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_id, int32_t cur_func_scope) {
