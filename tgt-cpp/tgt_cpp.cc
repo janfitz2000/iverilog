@@ -204,8 +204,15 @@ extern "C" DLLEXPORT int target_design(ivl_design_t des) {
 }
 
 extern "C" DLLEXPORT const char* target_query(const char* key) {
-    if (key && std::strcmp(key, "version") == 0) {
+    if (!key) return nullptr;
+    if (std::strcmp(key, "version") == 0) {
         return "Icarus Verilog C++ AOT Code Generator (tgt-cpp)";
+    }
+    if (std::strcmp(key, "supports-width") == 0 || std::strcmp(key, "supports-period") == 0 ||
+        std::strcmp(key, "supports-setup") == 0 || std::strcmp(key, "supports-hold") == 0 ||
+        std::strcmp(key, "supports-recovery") == 0 || std::strcmp(key, "supports-removal") == 0 ||
+        std::strcmp(key, "supports-recrem") == 0 || std::strcmp(key, "supports-setuphold") == 0) {
+        return "1";
     }
     return nullptr;
 }

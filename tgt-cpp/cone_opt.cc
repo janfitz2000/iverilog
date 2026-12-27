@@ -59,17 +59,25 @@ static bool logic_fg1_op(ivl_logic_t lt, uint8_t& op_out) {
         case IVL_LO_BUFIF1: op_out = 10; return true;
         case IVL_LO_NOTIF0: op_out = 11; return true;
         case IVL_LO_NOTIF1: op_out = 12; return true;
+        case IVL_LO_EQUIV:  op_out = 13; return true;
+        case IVL_LO_IMPL:   op_out = 14; return true;
         default: return false;
     }
 }
 
-static bool is_eligible_fg1_logic(const DesignIR& ir, const LogicInfo& l, uint8_t& op_out) {
-    if (l.elided || l.out_nex < 0 || !l.delay.has_delay || !l.delay.is_const) return false;
+static bool is_eligible_fg1_logic(const DesignIR& ir, const LogicInfo& l, uint8_t& op_out, bool allow_zero_delay) {
+    if (l.elided || l.out_nex < 0) return false;
+    if (l.delay.has_delay) {
+        if (!l.delay.is_const) return false;
+    } else {
+        if (!allow_zero_delay) return false;
+    }
     const NexInfo& onx = ir.nexuses[l.out_nex];
-    if (onx.width != 1 || onx.vtype == IVL_VT_REAL || onx.is_forced || onx.is_cassigned || onx.is_dead) {
+    if (onx.width != 1 || onx.vtype == IVL_VT_REAL || onx.store_vec8 ||
+        onx.is_forced || onx.is_cassigned || onx.is_dead) {
         return false;
     }
-    if (l.in_nex.empty() || l.in_nex.size() > 4) return false;
+    if (l.in_nex.empty()) return false;
     if (!logic_fg1_op(ivl_logic_type(l.log), op_out)) return false;
     if (op_out >= 9 && l.in_nex.size() != 2) return false;
     for (int32_t inx : l.in_nex) {
@@ -137,6 +145,24 @@ static int count_raw_pin_uses(const DesignIR& ir, const CombNode& consumer, int3
     return 2;
 }
 
+static int count_raw_pin_uses_delayed(const DesignIR& ir, const DelayedNode& consumer, int32_t target_nex) {
+    int cnt = 0;
+    if (consumer.kind == DelayedKind::LOGIC) {
+        for (int32_t x : ir.logics[consumer.obj_id].in_nex) {
+            if (x == target_nex) cnt++;
+        }
+        return cnt;
+    }
+    if (consumer.kind == DelayedKind::LPM) {
+        const LpmInfo& lp = ir.lpms[consumer.obj_id];
+        for (int32_t x : lp.in_nex) if (x == target_nex) cnt++;
+        if (lp.sel_nex == target_nex) cnt++;
+        if (lp.en_nex == target_nex) cnt++;
+        return cnt;
+    }
+    return 2;
+}
+
 } // namespace
 
 void ConeOpt::build(DesignIR& ir) {
@@ -180,11 +206,18 @@ void ConeOpt::build(DesignIR& ir) {
     };
 
     // Pass 0a: Identify eligible multi-driver / TRI0 / TRI1 1-bit resolvers and single-driver 1-bit gates
+    size_t total_eligible_fg1 = 0;
+    for (const auto& l : ir.logics) {
+        uint8_t op = 0;
+        if (is_eligible_fg1_logic(ir, l, op, true)) total_eligible_fg1++;
+    }
+    bool allow_zero_delay_fg1 = (total_eligible_fg1 >= 16);
+
     std::vector<int32_t> fg1_gate_logic_ids;
     for (size_t i = 0; i < nnex; ++i) {
         NexInfo& nx = ir.nexuses[i];
         if (nx.canon_id != int32_t(i) || nx.is_const || nx.is_dead || nx.is_disjoint_part_pv) continue;
-        if (nx.width != 1 || nx.vtype == IVL_VT_REAL || nx.is_forced || nx.is_cassigned) continue;
+        if (nx.width != 1 || nx.vtype == IVL_VT_REAL || nx.store_vec8 || nx.is_forced || nx.is_cassigned) continue;
 
         bool needs_resolv = (nx.drivers.size() > 1) ||
                             (nx.stype == IVL_SIT_TRI0 || nx.stype == IVL_SIT_TRI1);
@@ -194,7 +227,7 @@ void ConeOpt::build(DesignIR& ir) {
             for (const auto& dr : nx.drivers) {
                 if (dr.kind == DriverKind::LOGIC) {
                     uint8_t op = 0;
-                    if (!is_eligible_fg1_logic(ir, ir.logics[dr.obj_id], op)) {
+                    if (!is_eligible_fg1_logic(ir, ir.logics[dr.obj_id], op, allow_zero_delay_fg1)) {
                         all_ok = false;
                         break;
                     }
@@ -237,7 +270,7 @@ void ConeOpt::build(DesignIR& ir) {
                     logic_fg1_op(ivl_logic_type(l.log), op);
                     Fg1GateIR g;
                     g.op = op;
-                    g.n_in = uint8_t(l.in_nex.size());
+                    g.n_in = uint16_t(l.in_nex.size());
                     g.str0 = l.str0;
                     g.str1 = l.str1;
                     g.is_strength = (rdesc.is_wired == 0) ? 1 : 0;
@@ -267,14 +300,14 @@ void ConeOpt::build(DesignIR& ir) {
                    nx.drivers[0].kind == DriverKind::LOGIC) {
             const LogicInfo& l = ir.logics[nx.drivers[0].obj_id];
             uint8_t op = 0;
-            if (!is_eligible_fg1_logic(ir, l, op)) continue;
+            if (!is_eligible_fg1_logic(ir, l, op, allow_zero_delay_fg1)) continue;
             uint32_t w = get_or_add_fg1_wire(nx.id);
             nx.fg1_driven = true;
             logic_in_fg1[l.id] = true;
 
             Fg1GateIR g;
             g.op = op;
-            g.n_in = uint8_t(l.in_nex.size());
+            g.n_in = uint16_t(l.in_nex.size());
             g.str0 = l.str0;
             g.str1 = l.str1;
             g.is_strength = nx.is_strength_aware ? 1 : 0;
@@ -293,8 +326,10 @@ void ConeOpt::build(DesignIR& ir) {
     // Pass 0b: Encode gate inputs & build CSR fanout
     for (size_t gi = 0; gi < fg1_gates.size(); ++gi) {
         const LogicInfo& l = ir.logics[fg1_gate_logic_ids[gi]];
+        fg1_gates[gi].in_off = uint32_t(fg1_gate_in.size());
+        fg1_gates[gi].n_in = uint16_t(l.in_nex.size());
         for (size_t k = 0; k < l.in_nex.size(); ++k) {
-            fg1_gates[gi].in[k] = encode_fg1_in(l.in_nex[k]);
+            fg1_gate_in.push_back(encode_fg1_in(l.in_nex[k]));
         }
     }
 
@@ -311,8 +346,9 @@ void ConeOpt::build(DesignIR& ir) {
 
     std::vector<std::vector<uint32_t>> wire_fans(n_fg1_wires);
     for (size_t gi = 0; gi < fg1_gates.size(); ++gi) {
-        for (uint8_t k = 0; k < fg1_gates[gi].n_in; ++k) {
-            uint32_t iw = fg1_gates[gi].in[k];
+        uint32_t off = fg1_gates[gi].in_off;
+        for (uint16_t k = 0; k < fg1_gates[gi].n_in; ++k) {
+            uint32_t iw = fg1_gate_in[off + k];
             if (iw < FG1_CONST_0_VAL) {
                 auto& wf = wire_fans[iw];
                 if (wf.empty() || wf.back() != uint32_t(gi)) {
@@ -361,7 +397,8 @@ void ConeOpt::build(DesignIR& ir) {
             dn.out_nex = l.out_nex;
             dn.drv_slot = slot;
             dn.delay = l.delay;
-            dn.is_scalar_1bit = (ir.nexuses[l.out_nex].width == 1);
+            dn.is_real = (ir.nexuses[l.out_nex].vtype == IVL_VT_REAL);
+            dn.is_scalar_1bit = (!dn.is_real && ir.nexuses[l.out_nex].width == 1);
             dn.is_strength = ir.nexuses[l.out_nex].is_strength_aware &&
                              ir.nexuses[l.out_nex].stype != IVL_SIT_TRIAND &&
                              ir.nexuses[l.out_nex].stype != IVL_SIT_TRIOR;
@@ -378,109 +415,29 @@ void ConeOpt::build(DesignIR& ir) {
         }
     }
 
-    // Helper: collect non-port static signal nexuses read inside a function body (for IVL_LPM_UFUNC)
-    std::function<void(ivl_expr_t, ivl_scope_t, std::vector<int32_t>&)> scan_ufunc_expr;
-    std::function<void(ivl_statement_t, ivl_scope_t, std::vector<int32_t>&)> scan_ufunc_stmt;
-    auto add_sig_deps = [&](ivl_signal_t sig, ivl_scope_t fsc, std::vector<int32_t>& deps) {
-        if (!sig) return;
-        for (unsigned p = 0; p < ivl_scope_ports(fsc); ++p) {
-            if (ivl_scope_port(fsc, p) == sig) return;
-        }
-        int32_t sid = ir.sig_id_of(sig);
-        if (sid < 0) return;
-        const SignalInfo& s = ir.sigs[sid];
-        if (s.is_auto) return;
-        if (!s.word_nex_ids.empty()) {
-            for (int32_t wn : s.word_nex_ids) add_unique(deps, wn);
-        } else {
-            add_unique(deps, s.nex_id);
-        }
-    };
-    scan_ufunc_expr = [&](ivl_expr_t ex, ivl_scope_t fsc, std::vector<int32_t>& deps) {
-        if (!ex) return;
-        switch (ivl_expr_type(ex)) {
-            case IVL_EX_SIGNAL:
-                add_sig_deps(ivl_expr_signal(ex), fsc, deps);
-                scan_ufunc_expr(ivl_expr_oper1(ex), fsc, deps);
-                break;
-            case IVL_EX_BINARY:
-                scan_ufunc_expr(ivl_expr_oper1(ex), fsc, deps);
-                scan_ufunc_expr(ivl_expr_oper2(ex), fsc, deps);
-                break;
-            case IVL_EX_UNARY:
-                scan_ufunc_expr(ivl_expr_oper1(ex), fsc, deps);
-                break;
-            case IVL_EX_TERNARY:
-                scan_ufunc_expr(ivl_expr_oper1(ex), fsc, deps);
-                scan_ufunc_expr(ivl_expr_oper2(ex), fsc, deps);
-                scan_ufunc_expr(ivl_expr_oper3(ex), fsc, deps);
-                break;
-            case IVL_EX_SELECT:
-                scan_ufunc_expr(ivl_expr_oper1(ex), fsc, deps);
-                scan_ufunc_expr(ivl_expr_oper2(ex), fsc, deps);
-                break;
-            case IVL_EX_CONCAT:
-            case IVL_EX_UFUNC:
-            case IVL_EX_SFUNC:
-                for (unsigned i = 0; i < ivl_expr_parms(ex); ++i) scan_ufunc_expr(ivl_expr_parm(ex, i), fsc, deps);
-                break;
-            default: break;
-        }
-    };
-    scan_ufunc_stmt = [&](ivl_statement_t st, ivl_scope_t fsc, std::vector<int32_t>& deps) {
-        if (!st) return;
-        switch (ivl_statement_type(st)) {
-            case IVL_ST_ASSIGN:
-            case IVL_ST_ASSIGN_NB:
-                scan_ufunc_expr(ivl_stmt_rval(st), fsc, deps);
-                for (unsigned i = 0; i < ivl_stmt_lvals(st); ++i) {
-                    ivl_lval_t lv = ivl_stmt_lval(st, i);
-                    scan_ufunc_expr(ivl_lval_part_off(lv), fsc, deps);
-                    scan_ufunc_expr(ivl_lval_idx(lv), fsc, deps);
-                }
-                break;
-            case IVL_ST_BLOCK:
-                for (unsigned i = 0; i < ivl_stmt_block_count(st); ++i)
-                    scan_ufunc_stmt(ivl_stmt_block_stmt(st, i), fsc, deps);
-                break;
-            case IVL_ST_CONDIT:
-                scan_ufunc_expr(ivl_stmt_cond_expr(st), fsc, deps);
-                scan_ufunc_stmt(ivl_stmt_cond_true(st), fsc, deps);
-                scan_ufunc_stmt(ivl_stmt_cond_false(st), fsc, deps);
-                break;
-            case IVL_ST_CASE: case IVL_ST_CASEX: case IVL_ST_CASEZ: case IVL_ST_CASER:
-                scan_ufunc_expr(ivl_stmt_cond_expr(st), fsc, deps);
-                for (unsigned i = 0; i < ivl_stmt_case_count(st); ++i) {
-                    scan_ufunc_expr(ivl_stmt_case_expr(st, i), fsc, deps);
-                    scan_ufunc_stmt(ivl_stmt_case_stmt(st, i), fsc, deps);
-                }
-                break;
-            case IVL_ST_FORLOOP:
-                scan_ufunc_stmt(ivl_stmt_init_stmt(st), fsc, deps);
-                scan_ufunc_expr(ivl_stmt_cond_expr(st), fsc, deps);
-                scan_ufunc_stmt(ivl_stmt_sub_stmt(st), fsc, deps);
-                scan_ufunc_stmt(ivl_stmt_step_stmt(st), fsc, deps);
-                break;
-            case IVL_ST_WHILE: case IVL_ST_DO_WHILE: case IVL_ST_REPEAT:
-                scan_ufunc_expr(ivl_stmt_cond_expr(st), fsc, deps);
-                scan_ufunc_stmt(ivl_stmt_sub_stmt(st), fsc, deps);
-                break;
-            case IVL_ST_FOREVER:
-                scan_ufunc_stmt(ivl_stmt_sub_stmt(st), fsc, deps);
-                break;
-            default: break;
-        }
-    };
-
     // 2. Collect LPM nodes (skip elided)
+    std::vector<bool> nex_ff_data(nnex, false);
     for (const auto& lp : ir.lpms) {
         if (lp.elided || lp.out_nex < 0) continue;
         ivl_lpm_type_t lt = ivl_lpm_type(lp.lpm);
         if (lt == IVL_LPM_FF) {
             ff_lpms.push_back(lp.id);
-            if (lp.clk_nex >= 0) add_unique(nex_ff_clk[lp.clk_nex], lp.id);
-            if (lp.aclr_nex >= 0) add_unique(nex_ff_async[lp.aclr_nex], lp.id);
-            if (lp.aset_nex >= 0) add_unique(nex_ff_async[lp.aset_nex], lp.id);
+            if (!lp.in_nex.empty() && lp.in_nex[0] >= 0) nex_ff_data[lp.in_nex[0]] = true;
+            if (lp.clk_nex >= 0) {
+                add_unique(nex_ff_clk[lp.clk_nex], lp.id);
+                nex_ff_data[lp.clk_nex] = true;
+            }
+            if (lp.en_nex >= 0) nex_ff_data[lp.en_nex] = true;
+            if (lp.aclr_nex >= 0) {
+                add_unique(nex_ff_async[lp.aclr_nex], lp.id);
+                nex_ff_data[lp.aclr_nex] = true;
+            }
+            if (lp.aset_nex >= 0) {
+                add_unique(nex_ff_async[lp.aset_nex], lp.id);
+                nex_ff_data[lp.aset_nex] = true;
+            }
+            if (lp.sclr_nex >= 0) nex_ff_data[lp.sclr_nex] = true;
+            if (lp.sset_nex >= 0) nex_ff_data[lp.sset_nex] = true;
             continue;
         }
         auto add_extra_lpm_deps = [&](std::vector<int32_t>& deps) {
@@ -488,8 +445,17 @@ void ConeOpt::build(DesignIR& ir) {
                 const SignalInfo& arr = ir.sigs[lp.array_sig_id];
                 for (int32_t wn : arr.word_nex_ids) add_unique(deps, wn);
             } else if (lt == IVL_LPM_UFUNC) {
-                ivl_scope_t fsc = ivl_lpm_define(lp.lpm);
-                if (fsc) scan_ufunc_stmt(ivl_scope_def(fsc), fsc, deps);
+                ivl_event_t trig = ivl_lpm_trigger(lp.lpm);
+                if (trig) {
+                    int32_t eid = ir.event_id_of(trig);
+                    if (eid >= 0) {
+                        const EventInfo& ev = ir.events[eid];
+                        for (int32_t x : ev.any_nex) add_unique(deps, x);
+                        for (int32_t x : ev.pos_nex) add_unique(deps, x);
+                        for (int32_t x : ev.neg_nex) add_unique(deps, x);
+                        for (int32_t x : ev.edg_nex) add_unique(deps, x);
+                    }
+                }
             }
         };
         int32_t slot = find_drv_slot(lp.out_nex, DriverKind::LPM, lp.id);
@@ -501,7 +467,8 @@ void ConeOpt::build(DesignIR& ir) {
             dn.out_nex = lp.out_nex;
             dn.drv_slot = slot;
             dn.delay = lp.delay;
-            dn.is_scalar_1bit = (ir.nexuses[lp.out_nex].width == 1);
+            dn.is_real = (ir.nexuses[lp.out_nex].vtype == IVL_VT_REAL);
+            dn.is_scalar_1bit = (!dn.is_real && ir.nexuses[lp.out_nex].width == 1);
             dn.is_strength = ir.nexuses[lp.out_nex].is_strength_aware &&
                              ir.nexuses[lp.out_nex].stype != IVL_SIT_TRIAND &&
                              ir.nexuses[lp.out_nex].stype != IVL_SIT_TRIOR;
@@ -534,7 +501,8 @@ void ConeOpt::build(DesignIR& ir) {
         dn.out_nex = c.out_nex;
         dn.drv_slot = slot;
         dn.delay = c.delay;
-        dn.is_scalar_1bit = (ir.nexuses[c.out_nex].width == 1);
+        dn.is_real = (ir.nexuses[c.out_nex].vtype == IVL_VT_REAL);
+        dn.is_scalar_1bit = (!dn.is_real && ir.nexuses[c.out_nex].width == 1);
         dn.is_strength = ir.nexuses[c.out_nex].is_strength_aware &&
                          ir.nexuses[c.out_nex].stype != IVL_SIT_TRIAND &&
                          ir.nexuses[c.out_nex].stype != IVL_SIT_TRIOR;
@@ -649,8 +617,9 @@ void ConeOpt::build(DesignIR& ir) {
         if (dl.src_nex >= 0) add_unique(nex_dyn_links[dl.src_nex], dl.id);
     }
 
-    // 7. Single-fanout unnamed acyclic CombNode expression inlining
+    // 7. Single-fanout unnamed acyclic CombNode expression inlining (into CombNode or DelayedNode)
     std::vector<int> subtree_size(nc, 1);
+    std::vector<int> delayed_subtree_size(delayed_nodes.size(), 1);
     for (size_t t = 0; t < nc; ++t) {
         CombNode& cn = comb_nodes[t];
         if (cn.in_cycle || cn.drv_slot >= 0) continue;
@@ -658,20 +627,28 @@ void ConeOpt::build(DesignIR& ir) {
         if (cn.out_nex < 0) continue;
         NexInfo& nx = ir.nexuses[cn.out_nex];
         if (nx.read_in_proc || nx.is_forced || nx.is_cassigned ||
-            nx.is_strength_aware || nx.is_disjoint_part_pv ||
+            nx.is_strength_aware || nx.store_vec8 || nx.is_disjoint_part_pv ||
             nx.vtype == IVL_VT_REAL || nx.fg1_wire >= 0) continue;
-        if (!nex_events[nx.id].empty() || !nex_delayed_fanout[nx.id].empty() ||
+        if (!nex_events[nx.id].empty() ||
             !nex_ff_clk[nx.id].empty() || !nex_ff_async[nx.id].empty() ||
-            !nex_dyn_links[nx.id].empty()) continue;
-        if (nex_comb_fanout[nx.id].size() != 1) continue;
+            nex_ff_data[nx.id] || !nex_dyn_links[nx.id].empty()) continue;
         if (!is_inlineable_comb_op(ir, cn)) continue;
 
-        int32_t cons_t = nex_comb_fanout[nx.id][0];
-        if (cons_t <= int32_t(t)) continue;
-        if (count_raw_pin_uses(ir, comb_nodes[cons_t], nx.id) != 1) continue;
-        if (subtree_size[cons_t] + subtree_size[t] > 16) continue;
+        if (nex_comb_fanout[nx.id].size() == 1 && nex_delayed_fanout[nx.id].empty()) {
+            int32_t cons_t = nex_comb_fanout[nx.id][0];
+            if (cons_t <= int32_t(t)) continue;
+            if (count_raw_pin_uses(ir, comb_nodes[cons_t], nx.id) != 1) continue;
+            if (subtree_size[cons_t] + subtree_size[t] > 16) continue;
+            subtree_size[cons_t] += subtree_size[t];
+        } else if (nex_comb_fanout[nx.id].empty() && nex_delayed_fanout[nx.id].size() == 1) {
+            int32_t d_id = nex_delayed_fanout[nx.id][0];
+            if (count_raw_pin_uses_delayed(ir, delayed_nodes[d_id], nx.id) != 1) continue;
+            if (delayed_subtree_size[d_id] + subtree_size[t] > 16) continue;
+            delayed_subtree_size[d_id] += subtree_size[t];
+        } else {
+            continue;
+        }
 
-        subtree_size[cons_t] += subtree_size[t];
         cn.inlined = true;
         int32_t idx = int32_t(inlined_nodes.size());
         inlined_nodes.push_back(cn);
@@ -696,7 +673,7 @@ void ConeOpt::build(DesignIR& ir) {
         }
     }
 
-    // Rebuild nex_comb_fanout from transitive non-inlined leaf inputs
+    // Rebuild nex_comb_fanout and nex_delayed_fanout from transitive non-inlined leaf inputs
     nex_comb_fanout.assign(nnex, {});
     std::function<void(const CombNode&, int32_t)> add_leaf_fanout = [&](const CombNode& node, int32_t root_tid) {
         for (int32_t inx : node.in_nex) {
@@ -718,6 +695,22 @@ void ConeOpt::build(DesignIR& ir) {
         }
     }
 
+    nex_delayed_fanout.assign(nnex, {});
+    std::function<void(const std::vector<int32_t>&, int32_t)> add_delayed_leaf_fanout =
+        [&](const std::vector<int32_t>& inputs, int32_t dn_id) {
+            for (int32_t inx : inputs) {
+                if (inx < 0 || ir.nexuses[inx].is_const) continue;
+                if (ir.nexuses[inx].is_inlined) {
+                    add_delayed_leaf_fanout(inlined_nodes[ir.nexuses[inx].inlined_comb_id].in_nex, dn_id);
+                } else {
+                    add_unique(nex_delayed_fanout[inx], dn_id);
+                }
+            }
+        };
+    for (const auto& dn : delayed_nodes) {
+        add_delayed_leaf_fanout(dn.in_nex, dn.id);
+    }
+
     // Sort comb_fanout lists by topo_id for cache-friendly bitset writes
     for (auto& vec : nex_comb_fanout) {
         std::sort(vec.begin(), vec.end());
@@ -729,6 +722,7 @@ void ConeOpt::build(DesignIR& ir) {
         NexInfo& nx = ir.nexuses[fg1_wire_nex[w]];
         if (!nx.fg1_driven) continue;
         bool internal = !nx.read_in_proc &&
+                        !nex_ff_data[nx.id] &&
                         nex_comb_fanout[nx.id].empty() &&
                         nex_delayed_fanout[nx.id].empty() &&
                         nex_events[nx.id].empty() &&

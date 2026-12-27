@@ -506,6 +506,7 @@ struct Vec4<W, false> {
         q = zero();
         rem = zero();
         for (int bit = int(W) - 1; bit >= 0; --bit) {
+            uint64_t overflow_bit = (rem.a[NW - 1] >> (TOP_BITS - 1)) & 1ULL;
             // rem = (rem << 1) | num[bit]
             uint64_t carry = (num.a[bit >> 6] >> (bit & 63)) & 1ULL;
             for (unsigned i = 0; i < NW; ++i) {
@@ -514,7 +515,7 @@ struct Vec4<W, false> {
                 carry = next_c;
             }
             rem.a[NW - 1] &= TOP_MASK;
-            if (u_cmp(rem, den) >= 0) {
+            if (overflow_bit || u_cmp(rem, den) >= 0) {
                 rem = rem.sub(den);
                 q.a[bit >> 6] |= (1ULL << (bit & 63));
             }
@@ -1121,35 +1122,114 @@ inline void set_force_mask_bits(uint64_t* mask, int64_t off, unsigned pw, bool s
 
 template <unsigned W>
 inline double vec4_to_real(const Vec4<W>& v, bool is_signed) noexcept {
-    if (v.has_xz()) return 0.0;
-    if constexpr (W <= 64) {
-        return is_signed ? double(v.to_i64_signed()) : double(v.a);
-    } else {
-        if (is_signed && (v.a[Vec4<W>::NW - 1] & Vec4<W>::SIGN_BIT)) {
-            return -vec4_to_real(v.neg(), false);
+    if (v.is_2state()) {
+        if constexpr (W <= 64) {
+            return is_signed ? double(v.to_i64_signed()) : double(v.a);
+        } else {
+            if (is_signed && (v.a[Vec4<W>::NW - 1] & Vec4<W>::SIGN_BIT)) {
+                return -vec4_to_real(v.neg(), false);
+            }
+            double acc = 0.0, scale = 1.0;
+            for (unsigned i = 0; i < Vec4<W>::NW; ++i) {
+                acc += double(v.a[i]) * scale;
+                scale *= 18446744073709551616.0;
+            }
+            return acc;
         }
-        double acc = 0.0, scale = 1.0;
-        for (unsigned i = 0; i < Vec4<W>::NW; ++i) {
-            acc += double(v.a[i]) * scale;
-            scale *= 18446744073709551616.0;
-        }
-        return acc;
     }
+    if (v.get_bit(W - 1) != BIT4_1) {
+        is_signed = false;
+    }
+    double res = 0.0;
+    if (is_signed) {
+        uint8_t carry = BIT4_1;
+        for (unsigned idx = 0; idx < W; ++idx) {
+            uint8_t b = v.get_bit(idx);
+            uint8_t a = (b == BIT4_0) ? BIT4_1 : (b == BIT4_1 ? BIT4_0 : BIT4_X);
+            if (a >= 2 || carry >= 2) {
+                carry = BIT4_X;
+            } else {
+                uint8_t sum = a + carry;
+                if (sum == 1) {
+                    carry = BIT4_0;
+                    res += std::ldexp(1.0, int(idx));
+                } else if (sum == 2) {
+                    carry = BIT4_1;
+                }
+            }
+        }
+        res *= -1.0;
+    } else {
+        for (unsigned idx = 0; idx < W; ++idx) {
+            if (v.get_bit(idx) == BIT4_1) {
+                res += std::ldexp(1.0, int(idx));
+            }
+        }
+    }
+    return res;
 }
 
 template <unsigned W>
 inline Vec4<W> real_to_vec4(double d) noexcept {
     if (!std::isfinite(d)) return Vec4<W>::all_x();
-    double rd = std::round(d);
-    if (rd < 0.0) {
-        uint64_t mag = static_cast<uint64_t>(-rd);
-        return Vec4<W>::zero().sub(Vec4<W>::from_u64(mag));
+    bool is_neg = false;
+    if (d < 0.0) {
+        is_neg = true;
+        d = -d;
     }
-    return Vec4<W>::from_u64(static_cast<uint64_t>(rd));
+    int exponent = 0;
+    double fraction = std::frexp(d, &exponent);
+
+    if (exponent < 62) {
+        int64_t sval = static_cast<int64_t>(std::llround(d));
+        if (is_neg) sval = -sval;
+        Vec4<W> r = Vec4<W>::zero();
+        if (sval < 0) {
+            for (unsigned i = 0; i < Vec4<W>::NW; ++i) vec_word_a_mut(r, i) = ~0ULL;
+        }
+        vec_word_a_mut(r, 0) = static_cast<uint64_t>(sval);
+        vec_mask_top(r);
+        return r;
+    }
+
+    Vec4<W> r = Vec4<W>::zero();
+    unsigned nwords = unsigned(exponent - 1) / 64U;
+    unsigned my_words = Vec4<W>::NW - 1U;
+
+    fraction = std::ldexp(fraction, (exponent - 1) % 64 + 1);
+
+    // Skip any leading words above my_words
+    for (int idx = int(nwords); idx > int(my_words); --idx) {
+        uint64_t bits = static_cast<uint64_t>(fraction);
+        fraction = fraction - double(bits);
+        fraction = std::ldexp(fraction, 64);
+    }
+
+    if (my_words == 0) {
+        uint64_t bits = static_cast<uint64_t>(fraction);
+        vec_word_a_mut(r, 0) = bits;
+        fraction = fraction - double(bits);
+        vec_mask_top(r);
+        if (fraction >= 0.5) r = r.add(Vec4<W>::from_u64(1ULL));
+    } else {
+        unsigned lim = (nwords < my_words) ? nwords : my_words;
+        for (int idx = int(lim); idx >= 0; --idx) {
+            uint64_t bits = static_cast<uint64_t>(fraction);
+            vec_word_a_mut(r, unsigned(idx)) = bits;
+            fraction = fraction - double(bits);
+            fraction = std::ldexp(fraction, 64);
+        }
+        vec_mask_top(r);
+        if (fraction >= std::ldexp(0.5, 64)) r = r.add(Vec4<W>::from_u64(1ULL));
+    }
+
+    if (is_neg) {
+        r = r.neg();
+    }
+    return r;
 }
 
 static inline bool real_eeq(double a, double b) noexcept {
-    if (std::isnan(a) && std::isnan(b)) return true;
     uint64_t ua, ub;
     std::memcpy(&ua, &a, 8);
     std::memcpy(&ub, &b, 8);
@@ -1237,10 +1317,111 @@ struct Vec8 {
     }
     Vec8 apply_hiz_default(uint8_t hiz_s) const noexcept {
         Vec8 r{};
-        for (unsigned i = 0; i < W; ++i) r.s[i] = ((s[i] & 0x77) == 0) ? hiz_s : s[i];
+        if (hiz_s == 0) {
+            std::memcpy(r.s, s, W);
+            return r;
+        }
+        for (unsigned i = 0; i < W; ++i) r.s[i] = resolve_scalar8(s[i], hiz_s);
         return r;
     }
 };
+
+template <unsigned Base, unsigned PW, unsigned W>
+inline Vec8<W> vec8_part_pv(const Vec8<PW>& src) noexcept {
+    Vec8<W> r = Vec8<W>::all_z();
+    for (unsigned i = 0; i < PW && Base + i < W; ++i) {
+        r.s[Base + i] = src.s[i];
+    }
+    return r;
+}
+
+template <unsigned Base, unsigned PW, unsigned W>
+inline Vec8<PW> vec8_slice(const Vec8<W>& src) noexcept {
+    Vec8<PW> r{};
+    constexpr uint8_t sx = make_scalar8(BIT4_X, 6, 6);
+    for (unsigned i = 0; i < PW; ++i) {
+        r.s[i] = (Base + i < W) ? src.s[Base + i] : sx;
+    }
+    return r;
+}
+
+template <unsigned WH, unsigned WL>
+inline Vec8<WH + WL> vec8_concat(const Vec8<WH>& hi, const Vec8<WL>& lo) noexcept {
+    Vec8<WH + WL> r{};
+    for (unsigned i = 0; i < WL; ++i) r.s[i] = lo.s[i];
+    for (unsigned i = 0; i < WH; ++i) r.s[WL + i] = hi.s[i];
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Exact Rise/Fall/Decay Transition Delays (matching vvp/delay.cc)
+// ---------------------------------------------------------------------------
+static inline constexpr uint64_t bit_transition_delay(uint8_t from, uint8_t to,
+                                                      uint64_t rise, uint64_t fall,
+                                                      uint64_t decay) noexcept {
+    if (from == to) return 0;
+    switch (to) {
+        case BIT4_0: return fall;
+        case BIT4_1: return rise;
+        case BIT4_Z: return decay;
+        default: {
+            uint64_t m = (rise < fall) ? rise : fall;
+            return (decay < m) ? decay : m;
+        }
+    }
+}
+
+template <unsigned W>
+inline uint64_t vec_transition_delay(const Vec4<W>& old_v, const Vec4<W>& new_v,
+                                     uint64_t rise, uint64_t fall,
+                                     uint64_t decay) noexcept {
+    if (rise == fall && fall == decay) {
+        return old_v.eeq(new_v) ? 0 : rise;
+    }
+    uint64_t min_d = (rise < fall) ? rise : fall;
+    if (decay < min_d) min_d = decay;
+
+    uint64_t to0 = 0, to1 = 0, toZ = 0, toX = 0;
+    if constexpr (W <= 64) {
+        uint64_t diff = ((old_v.a ^ new_v.a) | (old_v.b ^ new_v.b)) & Vec4<W>::MASK;
+        if (diff == 0) return 0;
+        to0 = diff & ~new_v.a & ~new_v.b;
+        to1 = diff &  new_v.a & ~new_v.b;
+        toZ = diff & ~new_v.a &  new_v.b;
+        toX = diff &  new_v.a &  new_v.b;
+    } else {
+        for (unsigned i = 0; i < Vec4<W>::NW; ++i) {
+            uint64_t m = (i + 1 == Vec4<W>::NW) ? Vec4<W>::TOP_MASK : ~0ULL;
+            uint64_t diff = ((old_v.a[i] ^ new_v.a[i]) | (old_v.b[i] ^ new_v.b[i])) & m;
+            if (diff == 0) continue;
+            to0 |= diff & ~new_v.a[i] & ~new_v.b[i];
+            to1 |= diff &  new_v.a[i] & ~new_v.b[i];
+            toZ |= diff & ~new_v.a[i] &  new_v.b[i];
+            toX |= diff &  new_v.a[i] &  new_v.b[i];
+        }
+    }
+    uint64_t d = 0;
+    if (to0 && fall > d) d = fall;
+    if (to1 && rise > d) d = rise;
+    if (toZ && decay > d) d = decay;
+    if (toX && min_d > d) d = min_d;
+    return d;
+}
+
+template <unsigned W>
+inline uint64_t vec8_transition_delay(const Vec8<W>& old_v, const Vec8<W>& new_v,
+                                      uint64_t rise, uint64_t fall,
+                                      uint64_t decay) noexcept {
+    if (old_v.eeq(new_v)) return 0;
+    uint64_t d = 0;
+    for (unsigned i = 0; i < W; ++i) {
+        uint64_t bd = bit_transition_delay(scalar8_to_bit4(old_v.s[i]),
+                                           scalar8_to_bit4(new_v.s[i]),
+                                           rise, fall, decay);
+        if (bd > d) d = bd;
+    }
+    return d;
+}
 
 // ---------------------------------------------------------------------------
 // Lightweight Raw-Memory FIFO Queue (zero std::vector overhead on hot path)
@@ -1359,6 +1540,12 @@ struct InertialVec8 {
     Vec8<W> pending = Vec8<W>::all_z();
 };
 
+struct InertialReal {
+    uint32_t gen = 0;
+    uint8_t active = 0;
+    double pending = 0.0;
+};
+
 struct Scheduler {
     static constexpr uint32_t WHEEL_BITS = 16;
     static constexpr uint32_t WHEEL_SIZE = 1U << WHEEL_BITS;
@@ -1389,6 +1576,7 @@ struct Scheduler {
 
     uint64_t now = 0;
     bool finish_req = false;
+    bool proc_abort = false;
     int exit_code = 0;
 
     FastQueue<SchedItem> start_q;
@@ -1557,6 +1745,100 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Compact Inertial Delay Evaluation Helpers
+// ---------------------------------------------------------------------------
+inline bool eval_inertial_1(Inertial1& del, uint8_t nv, uint8_t cv,
+                            uint64_t rise, uint64_t fall, uint64_t decay,
+                            Scheduler& sched, EventFn commit_cb, uint32_t did) {
+    if (nv == cv) {
+        del.gen++;
+        del.active = 0;
+        return false;
+    }
+    if (del.active && nv == del.pending) return false;
+    uint64_t d = bit_transition_delay(cv, nv, rise, fall, decay);
+    if (d == 0) {
+        del.gen++;
+        del.active = 0;
+        return true;
+    }
+    uint32_t gen = ++del.gen;
+    del.pending = nv;
+    del.active = 1;
+    sched.schedule_at(d, commit_cb, did, gen, REG_ACTIVE);
+    return false;
+}
+
+template <unsigned W>
+inline bool eval_inertial_vec4(InertialVec<W>& del, const Vec4<W>& nv, const Vec4<W>& cv,
+                               uint64_t rise, uint64_t fall, uint64_t decay,
+                               Scheduler& sched, EventFn commit_cb, uint32_t did) {
+    if (nv.eeq(cv)) {
+        del.gen++;
+        del.active = 0;
+        return false;
+    }
+    if (del.active && nv.eeq(del.pending)) return false;
+    uint64_t d = vec_transition_delay(cv, nv, rise, fall, decay);
+    if (d == 0) {
+        del.gen++;
+        del.active = 0;
+        return true;
+    }
+    uint32_t gen = ++del.gen;
+    del.pending = nv;
+    del.active = 1;
+    sched.schedule_at(d, commit_cb, did, gen, REG_ACTIVE);
+    return false;
+}
+
+template <unsigned W>
+inline bool eval_inertial_vec8(InertialVec8<W>& del, const Vec8<W>& nv, const Vec8<W>& cv,
+                               uint64_t rise, uint64_t fall, uint64_t decay,
+                               Scheduler& sched, EventFn commit_cb, uint32_t did) {
+    if (nv.eeq(cv)) {
+        del.gen++;
+        del.active = 0;
+        return false;
+    }
+    if (del.active && nv.eeq(del.pending)) return false;
+    uint64_t d = vec8_transition_delay(cv, nv, rise, fall, decay);
+    if (d == 0) {
+        del.gen++;
+        del.active = 0;
+        return true;
+    }
+    uint32_t gen = ++del.gen;
+    del.pending = nv;
+    del.active = 1;
+    sched.schedule_at(d, commit_cb, did, gen, REG_ACTIVE);
+    return false;
+}
+
+inline bool eval_inertial_real(InertialReal& del, double nv, double cv,
+                               uint64_t rise, uint64_t fall, uint64_t decay,
+                               Scheduler& sched, EventFn commit_cb, uint32_t did) {
+    if (real_eeq(nv, cv)) {
+        del.gen++;
+        del.active = 0;
+        return false;
+    }
+    if (del.active && real_eeq(nv, del.pending)) return false;
+    uint64_t d = (rise < fall) ? rise : fall;
+    if (decay < d) d = decay;
+    if (d == 0) {
+        del.gen++;
+        del.active = 0;
+        return true;
+    }
+    uint32_t gen = ++del.gen;
+    del.pending = nv;
+    del.active = 1;
+    sched.schedule_at(d, commit_cb, did, gen, REG_ACTIVE);
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // Data-Driven 1-Bit Delayed Gate Engine (FastGate1Engine)
 // ---------------------------------------------------------------------------
 static constexpr uint32_t FG1_CONST_0 = 0xFFFFFFFCU;
@@ -1568,19 +1850,20 @@ enum class Gate1Op : uint8_t {
     BUF = 0, BUFZ = 1, NOT = 2, AND = 3, NAND = 4,
     OR = 5, NOR = 6, XOR = 7, XNOR = 8,
     BUFIF0 = 9, BUFIF1 = 10, NOTIF0 = 11, NOTIF1 = 12,
+    EQUIV = 13, IMPL = 14,
 };
 
 struct Gate1Desc {
     Gate1Op op;
-    uint8_t n_in;          // 1..4
     uint8_t str0;          // 0..7
     uint8_t str1;          // 0..7
     uint8_t is_strength;   // 1 if drives strength-aware 1-bit wire/slot
     uint8_t is_uniform;    // 1 if d_rise == d_fall == d_decay
+    uint16_t n_in;         // number of inputs in gate_in[in_off .. in_off + n_in)
     uint16_t drv_slot;     // slot offset inside resolv[resolv_idx]
     int32_t resolv_idx;    // -1 for single-driver wire, else index into resolv[]
     uint32_t out_wire;     // index into b1[]
-    uint32_t in[4];        // wire indices or FG1_CONST_0/1/Z/X
+    uint32_t in_off;       // offset into gate_in[]
     uint64_t d_rise;
     uint64_t d_fall;
     uint64_t d_decay;
@@ -1607,6 +1890,7 @@ using BridgeOutFn = void (*)(void* sim, uint32_t bridge_id, uint8_t bit4);
 struct FastGate1Engine {
     const Gate1Desc* gates = nullptr;
     uint32_t n_gates = 0;
+    const uint32_t* gate_in = nullptr;
     const Resolv1Desc* resolv = nullptr;
     uint32_t n_resolv = 0;
     const uint32_t* fan_off = nullptr;      // length n_wires + 1
@@ -1624,7 +1908,7 @@ struct FastGate1Engine {
     EventFn sweep_cb = nullptr;
     BridgeOutFn bridge_out_cb = nullptr;
 
-    void init(const Gate1Desc* g, uint32_t ng,
+    void init(const Gate1Desc* g, uint32_t ng, const uint32_t* gin,
               const Resolv1Desc* r, uint32_t nr, uint32_t total_drv_slots,
               const uint32_t* foff, const uint32_t* fgates,
               const uint32_t* wbridge, uint32_t nw,
@@ -1684,6 +1968,7 @@ struct DumpVarMeta {
 struct WaveDumper {
     DumpFormat format = DumpFormat::VCD;
     std::string file_path;
+    std::string default_dump_path;
     int time_precision = -9;
     bool initialized = false;
     bool header_emitted = false;
@@ -1756,7 +2041,7 @@ private:
 // Formatting ($display / $write / $strobe / $monitor) & System Helpers
 // ---------------------------------------------------------------------------
 struct FmtArg {
-    enum Kind : uint8_t { VEC4, REAL, STR, TIME };
+    enum Kind : uint8_t { VEC4, REAL, STR, TIME, STIME, REALTIME, STRENGTH };
     Kind kind;
     uint32_t width;
     bool is_signed;
@@ -1765,31 +2050,49 @@ struct FmtArg {
     double dval;
     const char* sval;
     uint64_t tval;
+    uint8_t s8 = 0;
 };
 
 template <unsigned W>
 inline FmtArg make_arg(const Vec4<W>& v, bool is_signed = false) noexcept {
-    if constexpr (W <= 64) return {FmtArg::VEC4, W, is_signed, &v.a, &v.b, 0.0, nullptr, 0};
-    else return {FmtArg::VEC4, W, is_signed, v.a, v.b, 0.0, nullptr, 0};
+    if constexpr (W <= 64) return {FmtArg::VEC4, W, is_signed, &v.a, &v.b, 0.0, nullptr, 0, 0};
+    else return {FmtArg::VEC4, W, is_signed, v.a, v.b, 0.0, nullptr, 0, 0};
 }
 inline FmtArg make_real_arg(double d) noexcept {
-    return {FmtArg::REAL, 0, true, nullptr, nullptr, d, nullptr, 0};
+    return {FmtArg::REAL, 0, true, nullptr, nullptr, d, nullptr, 0, 0};
+}
+inline FmtArg make_realtime_arg(double d) noexcept {
+    return {FmtArg::REALTIME, 0, true, nullptr, nullptr, d, nullptr, 0, 0};
 }
 inline FmtArg make_str_arg(const char* s) noexcept {
-    return {FmtArg::STR, 0, false, nullptr, nullptr, 0.0, s, 0};
+    return {FmtArg::STR, 0, false, nullptr, nullptr, 0.0, s, 0, 0};
+}
+inline FmtArg make_str_arg_len(const char* s, uint32_t len) noexcept {
+    return {FmtArg::STR, len, false, nullptr, nullptr, 0.0, s, 0, 0};
 }
 inline FmtArg make_time_arg(uint64_t t) noexcept {
-    return {FmtArg::TIME, 64, false, nullptr, nullptr, 0.0, nullptr, t};
+    return {FmtArg::TIME, 64, false, nullptr, nullptr, 0.0, nullptr, t, 0};
+}
+inline FmtArg make_stime_arg(uint64_t t) noexcept {
+    return {FmtArg::STIME, 32, false, nullptr, nullptr, 0.0, nullptr, uint32_t(t), 0};
+}
+inline FmtArg make_strength_arg(uint8_t s8) noexcept {
+    return {FmtArg::STRENGTH, 1, false, nullptr, nullptr, 0.0, nullptr, 0, s8};
 }
 
+void reset_timeformat(int design_prec) noexcept;
+void set_timeformat(int units, int prec, const char* suff, int width) noexcept;
+
 void format_display(char default_fmt, bool newline, const char* scope_name,
-                    int scope_units, int design_prec,
+                    int scope_units, int scope_prec, int design_prec,
                     const FmtArg* args, size_t nargs);
 
 uint64_t scale_time_u64(uint64_t now, int scope_units, int design_prec) noexcept;
 double scale_time_real(uint64_t now, int scope_units, int design_prec) noexcept;
 int32_t verilog_random(int32_t* seed) noexcept;
-uint32_t verilog_urandom() noexcept;
+uint32_t verilog_urandom(int32_t* seed = nullptr) noexcept;
+uint32_t verilog_urandom_range(uint32_t maxval, uint32_t minval) noexcept;
+int32_t verilog_dist_uniform(int32_t* seed, int32_t start, int32_t end) noexcept;
 uint32_t verilog_clog2(const uint64_t* a, const uint64_t* b, uint32_t width) noexcept;
 
 } // namespace ivl_rt

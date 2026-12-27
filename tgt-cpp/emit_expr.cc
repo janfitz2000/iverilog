@@ -100,7 +100,8 @@ std::string nex_read_expr(const DesignIR& ir, int32_t nex_id) {
 std::string sig_read_expr(const DesignIR& ir, int32_t sig_id, int32_t cur_func_scope) {
     const SignalInfo& s = ir.sigs[sig_id];
     if (s.is_auto) {
-        return "cur_S" + std::to_string(s.scope_id) + "->v_" + std::to_string(sig_id);
+        int32_t root = ir.scopes[s.scope_id].auto_root_id;
+        return "rd_S" + std::to_string(root) + "->v_" + std::to_string(sig_id);
     }
     // Check if this signal is a static function's return variable
     if (cur_func_scope >= 0 && s.scope_id == cur_func_scope) {
@@ -158,7 +159,7 @@ std::string emit_expr_real(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                 }
                 std::string idx_e = emit_expr_vec4(ir, idx_ex, cur_scope_id, cur_func_scope);
                 std::string arr = s.is_auto
-                    ? ("cur_S" + std::to_string(s.scope_id) + "->arr_" + std::to_string(sid))
+                    ? ("rd_S" + std::to_string(ir.scopes[s.scope_id].auto_root_id) + "->arr_" + std::to_string(sid))
                     : ("arr_" + std::to_string(sid));
                 return "([&]() -> double { auto _i = " + idx_e +
                        "; uint64_t _iu = ivl_rt::vec4_to_index(_i); if (_i.has_xz() || _iu >= " + std::to_string(s.array_count) +
@@ -168,6 +169,21 @@ std::string emit_expr_real(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
         }
         case IVL_EX_UNARY: {
             char op = ivl_expr_opcode(ex);
+            if (op == 'I' || op == 'i' || op == 'D' || op == 'd') {
+                ivl_expr_t sub_ex = ivl_expr_oper1(ex);
+                bool incr = (op == 'I' || op == 'i');
+                bool pre = (op == 'I' || op == 'D');
+                ivl_signal_t sig = (ivl_expr_type(sub_ex) == IVL_EX_SIGNAL) ? ivl_expr_signal(sub_ex)
+                                 : ivl_expr_signal(ivl_expr_oper1(sub_ex));
+                int32_t sid = ir.sig_id_of(sig);
+                const SignalInfo& si = ir.sigs[sid];
+                std::string rd = sig_read_expr(ir, sid, cur_func_scope);
+                std::string wr = si.is_auto
+                    ? ("wt_S" + std::to_string(ir.scopes[si.scope_id].auto_root_id) + "->v_" + std::to_string(sid) + " = _nv")
+                    : ("set_n" + std::to_string(si.nex_id) + "(_nv)");
+                return "([&]() -> double { double _ov = " + rd + "; double _nv = _ov " + (incr ? "+ 1.0" : "- 1.0") + "; " +
+                       wr + "; return " + (pre ? "_nv" : "_ov") + "; })()";
+            }
             std::string sub = emit_expr_real(ir, ivl_expr_oper1(ex), cur_scope_id, cur_func_scope);
             if (op == '-') return "(-(" + sub + "))";
             if (op == 'm') return "std::fabs(" + sub + ")";
@@ -183,7 +199,10 @@ std::string emit_expr_real(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                 case '-': return "((" + l + ") - (" + r + "))";
                 case '*': return "((" + l + ") * (" + r + "))";
                 case '/': return "((" + l + ") / (" + r + "))";
+                case '%': return "std::fmod(" + l + ", " + r + ")";
                 case 'p': return "std::pow(" + l + ", " + r + ")";
+                case 'm': return "([&]() -> double { double _l = (" + l + "), _r = (" + r + "); return (_l < _r) ? _l : _r; })()";
+                case 'M': return "([&]() -> double { double _l = (" + l + "), _r = (" + r + "); return (_l > _r) ? _l : _r; })()";
                 default: return "0.0";
             }
         }
@@ -191,8 +210,11 @@ std::string emit_expr_real(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
             std::string c = emit_expr_vec4(ir, ivl_expr_oper1(ex), cur_scope_id, cur_func_scope);
             std::string t = emit_expr_real(ir, ivl_expr_oper2(ex), cur_scope_id, cur_func_scope);
             std::string f = emit_expr_real(ir, ivl_expr_oper3(ex), cur_scope_id, cur_func_scope);
-            return "([&]() -> double { auto _c = (" + c + ").red_or(); if (_c.b) { double _t = " + t +
-                   ", _f = " + f + "; return (_t == _f) ? _t : 0.0; } return _c.a ? (" + t + ") : (" + f + "); })()";
+            return "([&]() -> double { auto _c = (" + c + ").red_or(); "
+                   "auto _et = [&]() -> double { return (" + t + "); }; "
+                   "auto _ef = [&]() -> double { return (" + f + "); }; "
+                   "if (_c.b) { double _t = _et(), _f = _ef(); return (_t == _f) ? _t : 0.0; } "
+                   "return _c.a ? _et() : _ef(); })()";
         }
         case IVL_EX_SFUNC: {
             const char* name = ivl_expr_name(ex);
@@ -202,7 +224,14 @@ std::string emit_expr_real(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                        std::to_string(ir.time_precision) + ")";
             }
             if (std::strcmp(name, "$itor") == 0 && ivl_expr_parms(ex) == 1) {
-                return emit_expr_real(ir, ivl_expr_parm(ex, 0), cur_scope_id, cur_func_scope);
+                ivl_expr_t a0 = ivl_expr_parm(ex, 0);
+                if (ivl_expr_value(a0) == IVL_VT_REAL) {
+                    std::string rv = emit_expr_real(ir, a0, cur_scope_id, cur_func_scope);
+                    return "([&]() -> double { double _d = (" + rv + "); "
+                           "if (!std::isfinite(_d)) return 0.0; "
+                           "return double(int32_t(int64_t(std::round(_d)))); })()";
+                }
+                return emit_expr_real(ir, a0, cur_scope_id, cur_func_scope);
             }
             if (std::strcmp(name, "$bitstoreal") == 0 && ivl_expr_parms(ex) == 1) {
                 std::string arg = emit_expr_vec4(ir, ivl_expr_parm(ex, 0), cur_scope_id, cur_func_scope);
@@ -300,7 +329,7 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                     return oss.str();
                 }
                 std::string arr = s.is_auto
-                    ? ("cur_S" + std::to_string(s.scope_id) + "->arr_" + std::to_string(sid))
+                    ? ("rd_S" + std::to_string(ir.scopes[s.scope_id].auto_root_id) + "->arr_" + std::to_string(sid))
                     : ("arr_" + std::to_string(sid));
                 if (extract_const_u64(idx_ex, cidx)) {
                     if (cidx < s.array_count) return arr + "[" + std::to_string(cidx) + "]";
@@ -317,6 +346,17 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
         case IVL_EX_SELECT: {
             ivl_expr_t sub = ivl_expr_oper1(ex);
             ivl_expr_t base = ivl_expr_oper2(ex);
+            if (base && ivl_expr_value(sub) == IVL_VT_STRING && ivl_expr_type(sub) == IVL_EX_STRING) {
+                std::string raw = unescape_ivl_string(ivl_expr_string(sub));
+                std::string lit = escape_c_string_len(raw);
+                std::string base_e = emit_expr_vec4(ir, base, cur_scope_id, cur_func_scope);
+                bool bsigned = (ivl_expr_signed(base) != 0);
+                return "([&]() -> " + vec4_type(ew) + " { static constexpr char _s[] = \"" + lit +
+                       "\"; auto _b = " + base_e + "; int64_t _i = ivl_rt::vec4_to_part_off(_b, " +
+                       (bsigned ? "true" : "false") + "); if (_b.has_xz() || _i < 0 || uint64_t(_i) >= " +
+                       std::to_string(raw.size()) + "ULL) return " + vec4_type(ew) + "::zero(); return " +
+                       vec4_type(ew) + "::from_u64(uint8_t(_s[_i])); })()";
+            }
             std::string sub_e = emit_expr_vec4(ir, sub, cur_scope_id, cur_func_scope);
             if (!base) {
                 return pad_expr(sub_e, ivl_expr_width(sub), ew, ivl_expr_signed(ex) != 0);
@@ -336,12 +376,31 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
         case IVL_EX_CONCAT: {
             unsigned repeat = ivl_expr_repeat(ex);
             unsigned np = ivl_expr_parms(ex);
+            if (repeat == 0) {
+                if (np == 0) return vec4_type(ew) + "::zero()";
+                std::ostringstream oss;
+                oss << "([&]() -> " << vec4_type(ew) << " { ";
+                for (unsigned i = 0; i < np; ++i) {
+                    ivl_expr_t p = ivl_expr_parm(ex, i);
+                    if (ivl_expr_value(p) == IVL_VT_REAL) {
+                        oss << "(void)(" << emit_expr_real(ir, p, cur_scope_id, cur_func_scope) << "); ";
+                    } else {
+                        oss << "(void)(" << emit_expr_vec4(ir, p, cur_scope_id, cur_func_scope) << "); ";
+                    }
+                }
+                oss << "return " << vec4_type(ew) << "::zero(); })()";
+                return oss.str();
+            }
             // NOTE: IVL_EX_CONCAT parm(0) is MSB, parm(np-1) is LSB!
+            std::vector<std::string> zero_rep_evals;
             std::string acc;
             bool first = true;
             for (unsigned i = 0; i < np; ++i) {
                 ivl_expr_t p = ivl_expr_parm(ex, i);
-                if (ivl_expr_type(p) == IVL_EX_CONCAT && ivl_expr_repeat(p) == 0) continue;
+                if (ivl_expr_type(p) == IVL_EX_CONCAT && ivl_expr_repeat(p) == 0) {
+                    zero_rep_evals.push_back(emit_expr_vec4(ir, p, cur_scope_id, cur_func_scope));
+                    continue;
+                }
                 std::string pe = emit_expr_vec4(ir, p, cur_scope_id, cur_func_scope);
                 if (first) {
                     acc = pe;
@@ -350,9 +409,16 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                     acc = "ivl_rt::concat(" + acc + ", " + pe + ")";
                 }
             }
-            if (first) return vec4_type(ew) + "::zero()";
-            if (repeat > 1) {
+            if (first) acc = vec4_type(ew) + "::zero()";
+            else if (repeat > 1) {
                 acc = "ivl_rt::replicate<" + std::to_string(repeat) + ">(" + acc + ")";
+            }
+            if (!zero_rep_evals.empty()) {
+                std::ostringstream oss;
+                oss << "([&]() { ";
+                for (const auto& ze : zero_rep_evals) oss << "(void)(" << ze << "); ";
+                oss << "return " << acc << "; })()";
+                return oss.str();
             }
             return acc;
         }
@@ -396,11 +462,12 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                     const SignalInfo& si = ir.sigs[sid];
                     std::string rd = sig_read_expr(ir, sid, cur_func_scope);
                     std::string op_s = incr ? ".add(" : ".sub(";
+                    std::string clamp = si.is_bool ? ".cast_bool()" : "";
                     std::string wr = si.is_auto
-                        ? (rd + " = _nv")
+                        ? ("wt_S" + std::to_string(ir.scopes[si.scope_id].auto_root_id) + "->v_" + std::to_string(sid) + " = _nv")
                         : ("set_n" + std::to_string(si.nex_id) + "(_nv)");
-                    return "([&]() { auto _ov = " + rd + "; auto _nv = _ov" + op_s +
-                           vec4_type(si.width) + "::from_u64(1ULL)); " + wr + "; return " +
+                    return "([&]() { auto _ov = " + rd + "; auto _nv = (_ov" + op_s +
+                           vec4_type(si.width) + "::from_u64(1ULL)))" + clamp + "; " + wr + "; return " +
                            (pre ? "_nv" : "_ov") + "; })()";
                 }
                 default:
@@ -511,6 +578,11 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
             bool is_s = (ivl_expr_signed(le) != 0) && (ivl_expr_signed(re) != 0);
             std::string lv = pad_expr(emit_expr_vec4(ir, le, cur_scope_id, cur_func_scope), ivl_expr_width(le), ew, is_s);
             std::string rv = pad_expr(emit_expr_vec4(ir, re, cur_scope_id, cur_func_scope), ivl_expr_width(re), ew, is_s);
+            if (op == 'm' || op == 'M') {
+                const char* cmp = (op == 'm') ? (is_s ? "lt_s" : "lt_u") : (is_s ? "gt_s" : "gt_u");
+                return "([&]() { auto _l = " + lv + "; auto _r = " + rv + "; auto _c = _l." + cmp +
+                       "(_r); if (_c.b) return " + vec4_type(ew) + "::all_x(); return _c.a ? _l : _r; })()";
+            }
             const char* fn = "add";
             switch (op) {
                 case '+': fn = "add"; break;
@@ -538,8 +610,10 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
             std::string t = pad_expr(emit_expr_vec4(ir, te, cur_scope_id, cur_func_scope), ivl_expr_width(te), ew, is_s);
             std::string f = pad_expr(emit_expr_vec4(ir, fe, cur_scope_id, cur_func_scope), ivl_expr_width(fe), ew, is_s);
             return "([&]() -> " + vec4_type(ew) + " { auto _c = (" + c + ").red_or(); "
-                   "if (_c.b == 0) return _c.a ? (" + t + ") : (" + f + "); "
-                   "return ivl_rt::mux_blend(_c, " + t + ", " + f + "); })()";
+                   "auto _et = [&]() -> " + vec4_type(ew) + " { return (" + t + "); }; "
+                   "auto _ef = [&]() -> " + vec4_type(ew) + " { return (" + f + "); }; "
+                   "if (_c.b == 0) return _c.a ? _et() : _ef(); "
+                   "return ivl_rt::mux_blend(_c, _et(), _ef()); })()";
         }
 
         case IVL_EX_UFUNC: {
@@ -571,20 +645,74 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                        std::to_string(units) + ", " + std::to_string(ir.time_precision) + "))";
             }
             if (std::strcmp(name, "$random") == 0) {
-                if (ivl_expr_parms(ex) == 1 && ivl_expr_type(ivl_expr_parm(ex, 0)) == IVL_EX_SIGNAL) {
-                    int32_t sid = ir.sig_id_of(ivl_expr_signal(ivl_expr_parm(ex, 0)));
-                    const SignalInfo& si = ir.sigs[sid];
-                    std::string rd = sig_read_expr(ir, sid, cur_func_scope);
-                    std::string wr = si.is_auto
-                        ? (rd + " = " + vec4_type(si.width) + "::from_u64(uint32_t(_s))")
-                        : ("set_n" + std::to_string(si.nex_id) + "(" + vec4_type(si.width) + "::from_u64(uint32_t(_s)))");
-                    return "([&]() { int32_t _s = int32_t(" + rd + ".to_u64()); int32_t _r = ivl_rt::verilog_random(&_s); " +
-                           wr + "; return " + vec4_type(ew) + "::from_u64(uint32_t(_r)); })()";
+                if (ivl_expr_parms(ex) == 1) {
+                    ivl_expr_t a0 = ivl_expr_parm(ex, 0);
+                    if (a0 && ivl_expr_type(a0) == IVL_EX_SIGNAL && !ivl_expr_oper1(a0)) {
+                        int32_t sid = ir.sig_id_of(ivl_expr_signal(a0));
+                        const SignalInfo& si = ir.sigs[sid];
+                        std::string rd = sig_read_expr(ir, sid, cur_func_scope);
+                        std::string sv = pad_expr("ivl_rt::Vec4<32>::from_u64(uint32_t(_s))", 32, si.width, true);
+                        std::string wr = si.is_auto
+                            ? ("wt_S" + std::to_string(ir.scopes[si.scope_id].auto_root_id) + "->v_" + std::to_string(sid) + " = " + sv)
+                            : ("set_n" + std::to_string(si.nex_id) + "(" + sv + ")");
+                        return "([&]() { int32_t _s = int32_t((" + rd + ").to_u64()); int32_t _r = ivl_rt::verilog_random(&_s); " +
+                               wr + "; return " + pad_expr("ivl_rt::Vec4<32>::from_u64(uint32_t(_r))", 32, ew, true) + "; })()";
+                    }
+                    std::string av = emit_expr_vec4(ir, a0, cur_scope_id, cur_func_scope);
+                    return "([&]() { int32_t _s = int32_t((" + av + ").to_u64()); int32_t _r = ivl_rt::verilog_random(&_s); return " +
+                           pad_expr("ivl_rt::Vec4<32>::from_u64(uint32_t(_r))", 32, ew, true) + "; })()";
                 }
-                return vec4_type(ew) + "::from_u64(uint32_t(ivl_rt::verilog_random(nullptr)))";
+                return pad_expr("ivl_rt::Vec4<32>::from_u64(uint32_t(ivl_rt::verilog_random(nullptr)))", 32, ew, true);
             }
             if (std::strcmp(name, "$urandom") == 0) {
-                return vec4_type(ew) + "::from_u64(ivl_rt::verilog_urandom())";
+                if (ivl_expr_parms(ex) == 1) {
+                    ivl_expr_t a0 = ivl_expr_parm(ex, 0);
+                    if (a0 && ivl_expr_type(a0) == IVL_EX_SIGNAL && !ivl_expr_oper1(a0)) {
+                        int32_t sid = ir.sig_id_of(ivl_expr_signal(a0));
+                        const SignalInfo& si = ir.sigs[sid];
+                        std::string rd = sig_read_expr(ir, sid, cur_func_scope);
+                        std::string sv = pad_expr("ivl_rt::Vec4<32>::from_u64(uint32_t(_s))", 32, si.width, true);
+                        std::string wr = si.is_auto
+                            ? ("wt_S" + std::to_string(ir.scopes[si.scope_id].auto_root_id) + "->v_" + std::to_string(sid) + " = " + sv)
+                            : ("set_n" + std::to_string(si.nex_id) + "(" + sv + ")");
+                        return "([&]() { int32_t _s = int32_t((" + rd + ").to_u64()); uint32_t _r = ivl_rt::verilog_urandom(&_s); " +
+                               wr + "; return " + pad_expr("ivl_rt::Vec4<32>::from_u64(_r)", 32, ew, false) + "; })()";
+                    }
+                    std::string av = emit_expr_vec4(ir, a0, cur_scope_id, cur_func_scope);
+                    return "([&]() { int32_t _s = int32_t((" + av + ").to_u64()); return " +
+                           pad_expr("ivl_rt::Vec4<32>::from_u64(ivl_rt::verilog_urandom(&_s))", 32, ew, false) + "; })()";
+                }
+                return pad_expr("ivl_rt::Vec4<32>::from_u64(ivl_rt::verilog_urandom(nullptr))", 32, ew, false);
+            }
+            if (std::strcmp(name, "$urandom_range") == 0) {
+                if (ivl_expr_parms(ex) == 1) {
+                    std::string a0 = emit_expr_vec4(ir, ivl_expr_parm(ex, 0), cur_scope_id, cur_func_scope);
+                    return pad_expr("ivl_rt::Vec4<32>::from_u64(ivl_rt::verilog_urandom_range(uint32_t((" + a0 + ").to_u64()), 0U))", 32, ew, false);
+                }
+                if (ivl_expr_parms(ex) >= 2) {
+                    std::string a0 = emit_expr_vec4(ir, ivl_expr_parm(ex, 0), cur_scope_id, cur_func_scope);
+                    std::string a1 = emit_expr_vec4(ir, ivl_expr_parm(ex, 1), cur_scope_id, cur_func_scope);
+                    return pad_expr("ivl_rt::Vec4<32>::from_u64(ivl_rt::verilog_urandom_range(uint32_t((" + a0 + ").to_u64()), uint32_t((" + a1 + ").to_u64())))", 32, ew, false);
+                }
+            }
+            if (std::strcmp(name, "$dist_uniform") == 0 && ivl_expr_parms(ex) == 3) {
+                ivl_expr_t a0 = ivl_expr_parm(ex, 0);
+                std::string a1 = emit_expr_vec4(ir, ivl_expr_parm(ex, 1), cur_scope_id, cur_func_scope);
+                std::string a2 = emit_expr_vec4(ir, ivl_expr_parm(ex, 2), cur_scope_id, cur_func_scope);
+                if (a0 && ivl_expr_type(a0) == IVL_EX_SIGNAL && !ivl_expr_oper1(a0)) {
+                    int32_t sid = ir.sig_id_of(ivl_expr_signal(a0));
+                    const SignalInfo& si = ir.sigs[sid];
+                    std::string rd = sig_read_expr(ir, sid, cur_func_scope);
+                    std::string sv = pad_expr("ivl_rt::Vec4<32>::from_u64(uint32_t(_s))", 32, si.width, true);
+                    std::string wr = si.is_auto
+                        ? ("wt_S" + std::to_string(ir.scopes[si.scope_id].auto_root_id) + "->v_" + std::to_string(sid) + " = " + sv)
+                        : ("set_n" + std::to_string(si.nex_id) + "(" + sv + ")");
+                    return "([&]() { int32_t _s = int32_t((" + rd + ").to_u64()); int32_t _st = int32_t((" + a1 + ").to_i64_signed()); int32_t _en = int32_t((" + a2 + ").to_i64_signed()); int32_t _r = ivl_rt::verilog_dist_uniform(&_s, _st, _en); " +
+                           wr + "; return " + pad_expr("ivl_rt::Vec4<32>::from_u64(uint32_t(_r))", 32, ew, true) + "; })()";
+                }
+                std::string av = emit_expr_vec4(ir, a0, cur_scope_id, cur_func_scope);
+                return "([&]() { int32_t _s = int32_t((" + av + ").to_u64()); int32_t _st = int32_t((" + a1 + ").to_i64_signed()); int32_t _en = int32_t((" + a2 + ").to_i64_signed()); int32_t _r = ivl_rt::verilog_dist_uniform(&_s, _st, _en); return " +
+                       pad_expr("ivl_rt::Vec4<32>::from_u64(uint32_t(_r))", 32, ew, true) + "; })()";
             }
             if (std::strcmp(name, "$test$plusargs") == 0 && ivl_expr_parms(ex) == 1) {
                 ivl_expr_t a0 = ivl_expr_parm(ex, 0);
@@ -603,7 +731,10 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
             }
             if (std::strcmp(name, "$rtoi") == 0 && ivl_expr_parms(ex) == 1) {
                 std::string rv = emit_expr_real(ir, ivl_expr_parm(ex, 0), cur_scope_id, cur_func_scope);
-                return vec4_type(ew) + "::from_u64(uint64_t(int64_t(" + rv + ")))";
+                return "([&]() -> " + vec4_type(ew) + " { double _d = (" + rv + "); "
+                       "if (!std::isfinite(_d)) return " + vec4_type(ew) + "::all_x(); "
+                       "uint64_t _u = (_d >= 0.0) ? uint64_t(_d) : (0ULL - uint64_t(-_d)); "
+                       "return " + vec4_type(ew) + "::from_u64(_u); })()";
             }
             if (std::strcmp(name, "$realtobits") == 0 && ivl_expr_parms(ex) == 1) {
                 std::string rv = emit_expr_real(ir, ivl_expr_parm(ex, 0), cur_scope_id, cur_func_scope);

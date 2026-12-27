@@ -25,10 +25,24 @@ static std::string struct_nex_read(const DesignIR& ir, const ConeOpt& opt, int32
 
 static std::string emit_logic_vec4_expr(const DesignIR& ir, const ConeOpt& opt, const LogicInfo& l) {
     ivl_logic_t lt = ivl_logic_type(l.log);
-    unsigned w = ir.nexuses[l.out_nex].width;
+    const NexInfo& onx = ir.nexuses[l.out_nex];
+    unsigned w = onx.width;
+    bool out_real = (onx.vtype == IVL_VT_REAL);
+    if (out_real) {
+        if (!l.in_nex.empty() && l.in_nex[0] >= 0) {
+            std::string iv = struct_nex_read(ir, opt, l.in_nex[0]);
+            if (ir.nexuses[l.in_nex[0]].vtype == IVL_VT_REAL) return iv;
+            return "ivl_rt::vec4_to_real(" + iv + ", false)";
+        }
+        return "0.0";
+    }
     auto in = [&](size_t idx) -> std::string {
         if (idx >= l.in_nex.size() || l.in_nex[idx] < 0) return vec4_type(w) + "::all_z()";
-        return struct_nex_read(ir, opt, l.in_nex[idx]);
+        std::string iv = struct_nex_read(ir, opt, l.in_nex[idx]);
+        if (ir.nexuses[l.in_nex[idx]].vtype == IVL_VT_REAL) {
+            return "ivl_rt::real_to_vec4<" + std::to_string(w) + ">(" + iv + ")";
+        }
+        return iv;
     };
 
     switch (lt) {
@@ -77,12 +91,32 @@ static std::string emit_logic_vec4_expr(const DesignIR& ir, const ConeOpt& opt, 
     }
 }
 
+static std::string emit_nex_vec8_expr(const DesignIR& ir, const ConeOpt& opt,
+                                      int32_t nex_id, uint8_t def_s0, uint8_t def_s1) {
+    if (nex_id < 0) return "ivl_rt::Vec8<1>::all_z()";
+    const NexInfo& nx = ir.nexuses[nex_id];
+    if (nx.store_vec8 && !nx.is_const && !nx.is_dead && !nx.is_inlined && !nx.fg1_internal) {
+        return "s8_" + std::to_string(nex_id);
+    }
+    return "ivl_rt::Vec8<" + std::to_string(nx.width) + ">::from_vec4(" +
+           struct_nex_read(ir, opt, nex_id) + ", " + std::to_string(def_s0) + ", " +
+           std::to_string(def_s1) + ")";
+}
+
 static std::string emit_logic_vec8_expr(const DesignIR& ir, const ConeOpt& opt, const LogicInfo& l) {
     ivl_logic_t lt = ivl_logic_type(l.log);
     unsigned w = ir.nexuses[l.out_nex].width;
+    if ((lt == IVL_LO_BUFT || (lt == IVL_LO_BUFZ && l.str0 == IVL_DR_STRONG && l.str1 == IVL_DR_STRONG)) &&
+        !l.in_nex.empty() && l.in_nex[0] >= 0 && ir.nexuses[l.in_nex[0]].store_vec8) {
+        return emit_nex_vec8_expr(ir, opt, l.in_nex[0], l.str0, l.str1);
+    }
     auto in = [&](size_t idx) -> std::string {
         if (idx >= l.in_nex.size() || l.in_nex[idx] < 0) return vec4_type(w) + "::all_z()";
-        return struct_nex_read(ir, opt, l.in_nex[idx]);
+        std::string iv = struct_nex_read(ir, opt, l.in_nex[idx]);
+        if (ir.nexuses[l.in_nex[idx]].vtype == IVL_VT_REAL) {
+            return "ivl_rt::real_to_vec4<" + std::to_string(w) + ">(" + iv + ")";
+        }
+        return iv;
     };
     if (lt == IVL_LO_BUFIF0 || lt == IVL_LO_BUFIF1 || lt == IVL_LO_NOTIF0 || lt == IVL_LO_NOTIF1) {
         bool en_inv = (lt == IVL_LO_BUFIF0 || lt == IVL_LO_NOTIF0);
@@ -121,9 +155,34 @@ static std::string emit_lpm_expr(const DesignIR& ir, const ConeOpt& opt, const L
             case IVL_LPM_SUB: return "((" + r_in(0) + ") - (" + r_in(1) + "))";
             case IVL_LPM_MULT: return "((" + r_in(0) + ") * (" + r_in(1) + "))";
             case IVL_LPM_DIVIDE: return "((" + r_in(0) + ") / (" + r_in(1) + "))";
+            case IVL_LPM_MOD: return "std::fmod(" + r_in(0) + ", " + r_in(1) + ")";
             case IVL_LPM_POW: return "std::pow(" + r_in(0) + ", " + r_in(1) + ")";
             case IVL_LPM_ABS: return "std::fabs(" + r_in(0) + ")";
             case IVL_LPM_CAST_REAL: return r_in(0);
+            case IVL_LPM_UFUNC: {
+                ivl_scope_t def = ivl_lpm_define(lp.lpm);
+                int32_t fsid = ir.scope_id_of(def);
+                std::ostringstream oss;
+                oss << "fn_S" << fsid << "(";
+                for (size_t i = 0; i < lp.in_nex.size(); ++i) {
+                    if (i) oss << ", ";
+                    ivl_signal_t port = ivl_scope_port(def, unsigned(i) + 1);
+                    if (ivl_signal_data_type(port) == IVL_VT_REAL) {
+                        oss << (in_real(i) ? in(i) : ("ivl_rt::vec4_to_real(" + in(i) + ", false)"));
+                    } else {
+                        unsigned pw = ivl_signal_width(port);
+                        if (in_real(i)) {
+                            oss << "ivl_rt::real_to_vec4<" << pw << ">(" << in(i) << ")";
+                        } else if (in_w(i) == pw) {
+                            oss << in(i);
+                        } else {
+                            oss << "ivl_rt::pad_u<" << pw << ">(" << in(i) << ")";
+                        }
+                    }
+                }
+                oss << ")";
+                return oss.str();
+            }
             case IVL_LPM_MUX: {
                 unsigned sz = ivl_lpm_size(lp.lpm);
                 std::string sel = struct_nex_read(ir, opt, lp.sel_nex);
@@ -205,8 +264,10 @@ static std::string emit_lpm_expr(const DesignIR& ir, const ConeOpt& opt, const L
             return "(" + a + ").abs_s()";
         }
         case IVL_LPM_CAST_INT:
+            if (!in_real(0)) return "ivl_rt::pad_u<" + std::to_string(out_w) + ">(" + in(0) + ")";
             return "ivl_rt::real_to_vec4<" + std::to_string(out_w) + ">(" + in(0) + ")";
         case IVL_LPM_CAST_INT2:
+            if (in_real(0)) return "ivl_rt::real_to_vec4<" + std::to_string(out_w) + ">(" + in(0) + ").cast_bool()";
             return "ivl_rt::pad_u<" + std::to_string(out_w) + ">((" + in(0) + ").cast_bool())";
         case IVL_LPM_SIGN_EXT:
             return "ivl_rt::pad_s<" + std::to_string(out_w) + ">(" + in(0) + ")";
@@ -360,9 +421,26 @@ static std::string emit_lpm_expr(const DesignIR& ir, const ConeOpt& opt, const L
             oss << "fn_S" << fsid << "(";
             for (size_t i = 0; i < lp.in_nex.size(); ++i) {
                 if (i) oss << ", ";
-                oss << in(i);
+                ivl_signal_t port = ivl_scope_port(def, unsigned(i) + 1);
+                if (ivl_signal_data_type(port) == IVL_VT_REAL) {
+                    oss << (in_real(i) ? in(i) : ("ivl_rt::vec4_to_real(" + in(i) + ", false)"));
+                } else {
+                    unsigned pw = ivl_signal_width(port);
+                    if (in_real(i)) {
+                        oss << "ivl_rt::real_to_vec4<" << pw << ">(" << in(i) << ")";
+                    } else if (in_w(i) == pw) {
+                        oss << in(i);
+                    } else {
+                        oss << "ivl_rt::pad_u<" << pw << ">(" << in(i) << ")";
+                    }
+                }
             }
             oss << ")";
+            unsigned fw = ivl_scope_func_width(def);
+            if (fw != out_w) {
+                return std::string(ivl_scope_func_signed(def) ? "ivl_rt::pad_s<" : "ivl_rt::pad_u<") +
+                       std::to_string(out_w) + ">(" + oss.str() + ")";
+            }
             return oss.str();
         }
         default:
@@ -370,23 +448,66 @@ static std::string emit_lpm_expr(const DesignIR& ir, const ConeOpt& opt, const L
     }
 }
 
-static std::string emit_delay_select_expr(const DesignIR& ir, const DelaySpec& ds,
-                                          const std::string& old_v, const std::string& new_v,
-                                          bool is_scalar_bit4) {
-    if (ds.is_uniform()) return std::to_string(ds.rise) + "ULL";
-    if (ds.is_const) {
-        if (is_scalar_bit4) {
-            return "((" + new_v + " == ivl_rt::BIT4_1) ? " + std::to_string(ds.rise) +
-                   "ULL : ((" + new_v + " == ivl_rt::BIT4_0) ? " + std::to_string(ds.fall) +
-                   "ULL : ((" + new_v + " == ivl_rt::BIT4_Z) ? " + std::to_string(ds.decay) +
-                   "ULL : " + std::to_string(std::min({ds.rise, ds.fall, ds.decay})) + "ULL)))";
+static std::string emit_lpm_vec8_expr(const DesignIR& ir, const ConeOpt& opt, const LpmInfo& lp) {
+    ivl_lpm_type_t lt = ivl_lpm_type(lp.lpm);
+    unsigned out_w = ir.nexuses[lp.out_nex].width;
+    if (lt == IVL_LPM_PART_PV) {
+        unsigned base = ivl_lpm_base(lp.lpm);
+        unsigned pw = ivl_lpm_width(lp.lpm);
+        if (!lp.in_nex.empty() && lp.in_nex[0] >= 0 && ir.nexuses[lp.in_nex[0]].store_vec8 &&
+            lp.str0 == IVL_DR_STRONG && lp.str1 == IVL_DR_STRONG) {
+            return "ivl_rt::vec8_part_pv<" + std::to_string(base) + ", " + std::to_string(pw) + ", " +
+                   std::to_string(out_w) + ">(s8_" + std::to_string(lp.in_nex[0]) + ")";
         }
-        (void)old_v;
-        return std::to_string(ds.rise) + "ULL";
+        return "ivl_rt::vec8_part_pv<" + std::to_string(base) + ", " + std::to_string(pw) + ", " +
+               std::to_string(out_w) + ">(ivl_rt::Vec8<" + std::to_string(pw) + ">::from_vec4(" +
+               struct_nex_read(ir, opt, lp.in_nex[0]) + ", " + std::to_string(lp.str0) + ", " +
+               std::to_string(lp.str1) + "))";
     }
-    // Dynamic delay expression (e.g., IVL_EX_SIGNAL)
-    return "([&]() -> uint64_t { auto _d = " + emit_expr_vec4(ir, ds.rise_expr, -1) +
-           "; return _d.has_xz() ? 0ULL : _d.to_u64(); })()";
+    if (lt == IVL_LPM_PART_VP && lp.in_nex.size() == 1 && lp.in_nex[0] >= 0 &&
+        ir.nexuses[lp.in_nex[0]].store_vec8 && lp.str0 == IVL_DR_STRONG && lp.str1 == IVL_DR_STRONG) {
+        unsigned base = lp.has_custom_base ? lp.part_base : ivl_lpm_base(lp.lpm);
+        unsigned pw = ivl_lpm_width(lp.lpm);
+        return "ivl_rt::vec8_slice<" + std::to_string(base) + ", " + std::to_string(pw) + ", " +
+               std::to_string(ir.nexuses[lp.in_nex[0]].width) + ">(s8_" + std::to_string(lp.in_nex[0]) + ")";
+    }
+    if (lt == IVL_LPM_CONCATZ ||
+        (lt == IVL_LPM_CONCAT && lp.str0 == IVL_DR_STRONG && lp.str1 == IVL_DR_STRONG)) {
+        bool any_v8 = (lt == IVL_LPM_CONCATZ);
+        if (!any_v8) {
+            for (int32_t inx : lp.in_nex) {
+                if (inx >= 0 && ir.nexuses[inx].store_vec8) { any_v8 = true; break; }
+            }
+        }
+        if (any_v8 && !lp.in_nex.empty()) {
+            std::string acc = emit_nex_vec8_expr(ir, opt, lp.in_nex[0], lp.str0, lp.str1);
+            for (size_t i = 1; i < lp.in_nex.size(); ++i) {
+                acc = "ivl_rt::vec8_concat(" + emit_nex_vec8_expr(ir, opt, lp.in_nex[i], lp.str0, lp.str1) + ", " + acc + ")";
+            }
+            return acc;
+        }
+    }
+    return "ivl_rt::Vec8<" + std::to_string(out_w) + ">::from_vec4(" +
+           emit_lpm_expr(ir, opt, lp) + ", " + std::to_string(lp.str0) + ", " +
+           std::to_string(lp.str1) + ")";
+}
+
+static std::string emit_delay_expr_u64(const DesignIR& ir, ivl_expr_t e, uint64_t scale) {
+    if (!e) return "0ULL";
+    uint64_t cv = 0;
+    if (ivl_expr_type(e) == IVL_EX_DELAY) {
+        return std::to_string(ivl_expr_delay_val(e)) + "ULL";
+    }
+    if (extract_const_u64(e, cv)) {
+        return std::to_string(cv * scale) + "ULL";
+    }
+    if (ivl_expr_value(e) == IVL_VT_REAL) {
+        return "([&]() -> uint64_t { double _dr = (" + emit_expr_real(ir, e, -1) + ") * " +
+               std::to_string(scale) + ".0; if (!std::isfinite(_dr)) return 0ULL; "
+               "double _r = std::round(_dr); return (_r >= 0.0) ? uint64_t(_r) : uint64_t(int64_t(_r)); })()";
+    }
+    return "([&]() -> uint64_t { auto _de = " + emit_expr_vec4(ir, e, -1) +
+           "; return _de.has_xz() ? 0ULL : (_de.to_u64() * " + std::to_string(scale) + "ULL); })()";
 }
 
 void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& opt) {
@@ -405,12 +526,13 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
     out.line("bool comb_sweep_queued = false;");
     out.raw("\n");
 
-    // 2. Automatic scope frame structs & inline 64-deep frame stacks
+    // 2. Automatic root scope frame structs & inline 64-deep frame stacks
     for (const auto& sc : ir.scopes) {
-        if (!sc.is_auto) continue;
+        if (!sc.is_auto || sc.auto_root_id != sc.id) continue;
         out.line("struct Frame_S%d {", sc.id);
         out.indent++;
-        out.line("Frame_S%d* prev = nullptr;", sc.id);
+        out.line("Frame_S%d* prev_wt = nullptr;", sc.id);
+        out.line("Frame_S%d* prev_rd = nullptr;", sc.id);
         out.line("bool on_heap = false;");
         for (int32_t sid : sc.auto_sigs) {
             const SignalInfo& s = ir.sigs[sid];
@@ -427,7 +549,8 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
         out.line("};");
         out.line("Frame_S%d frame_pool_S%d[64];", sc.id, sc.id);
         out.line("int frame_sp_S%d = 0;", sc.id);
-        out.line("Frame_S%d* cur_S%d = nullptr;", sc.id, sc.id);
+        out.line("Frame_S%d* rd_S%d = nullptr;", sc.id, sc.id);
+        out.line("Frame_S%d* wt_S%d = nullptr;", sc.id, sc.id);
         out.line("void alloc_S%d() {", sc.id);
         out.indent++;
         out.line("bool _heap = (frame_sp_S%d >= 64);", sc.id);
@@ -442,13 +565,29 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                          s.array_count, sid, vec4_type(s.width).c_str(), s.is_bool ? "zero" : "all_x");
             }
         }
-        out.line("f->prev = cur_S%d; cur_S%d = f;", sc.id, sc.id);
+        out.line("f->prev_wt = wt_S%d; wt_S%d = f;", sc.id, sc.id);
+        out.indent--;
+        out.line("}");
+        out.line("void enter_S%d() {", sc.id);
+        out.indent++;
+        out.line("Frame_S%d* f = wt_S%d;", sc.id, sc.id);
+        out.line("if (f) { f->prev_rd = rd_S%d; rd_S%d = f; }", sc.id, sc.id);
+        out.indent--;
+        out.line("}");
+        out.line("void leave_S%d() {", sc.id);
+        out.indent++;
+        out.line("Frame_S%d* f = rd_S%d;", sc.id, sc.id);
+        out.line("if (f) { wt_S%d = f->prev_wt; }", sc.id);
         out.indent--;
         out.line("}");
         out.line("void free_S%d() {", sc.id);
         out.indent++;
-        out.line("Frame_S%d* f = cur_S%d; cur_S%d = f->prev;", sc.id, sc.id, sc.id);
-        out.line("if (f->on_heap) delete f; else --frame_sp_S%d;", sc.id);
+        out.line("Frame_S%d* f = rd_S%d;", sc.id, sc.id);
+        out.line("if (!f) return;");
+        out.line("rd_S%d = f->prev_rd;", sc.id);
+        out.line("if (wt_S%d == f) wt_S%d = f->prev_wt;", sc.id, sc.id);
+        out.line("if (f->on_heap) delete f; else if (frame_sp_S%d > 0 && f == &frame_pool_S%d[frame_sp_S%d - 1]) --frame_sp_S%d;",
+                 sc.id, sc.id, sc.id, sc.id);
         out.indent--;
         out.line("}");
     }
@@ -466,13 +605,19 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
         } else {
             std::string vt = vec4_type(nx.width);
             const char* init_fn = "all_z";
-            if (nx.has_reg_driver) {
-                init_fn = (nx.vtype == IVL_VT_BOOL) ? "zero" : "all_x";
+            if (nx.vtype == IVL_VT_BOOL) {
+                init_fn = "zero";
+            } else if (nx.has_reg_driver) {
+                init_fn = "all_x";
             } else if (!nx.is_disjoint_part_pv && nx.drivers.size() == 1 && !nx.is_strength_aware &&
-                       (nx.drivers[0].kind == DriverKind::LOGIC || nx.drivers[0].kind == DriverKind::LPM)) {
+                       (nx.drivers[0].kind == DriverKind::LOGIC || nx.drivers[0].kind == DriverKind::LPM ||
+                        (nx.drivers[0].kind == DriverKind::CONST && ir.consts[nx.drivers[0].obj_id].delay.has_delay))) {
                 init_fn = "all_x";
             }
             out.line("%s n%d = %s::%s();", vt.c_str(), nx.id, vt.c_str(), init_fn);
+            if (nx.store_vec8) {
+                out.line("ivl_rt::Vec8<%u> s8_%d = ivl_rt::Vec8<%u>::all_z();", nx.width, nx.id, nx.width);
+            }
             if (nx.is_forced) {
                 unsigned nw = (nx.width + 63) / 64;
                 out.line("%s unf_%d = %s::%s();", vt.c_str(), nx.id, vt.c_str(), init_fn);
@@ -481,6 +626,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             }
         }
         if (nx.is_cassigned) {
+            out.line("bool ca_active_%d = false;", nx.id);
             out.line("int32_t ca_link_%d = -1;", nx.id);
         }
         if (nx.is_forced) {
@@ -516,10 +662,14 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
     // 5. Delayed node inertial slots
     for (const auto& dn : opt.delayed_nodes) {
         const NexInfo& nx = ir.nexuses[dn.out_nex];
-        if (dn.is_scalar_1bit && !dn.is_strength) {
-            out.line("ivl_rt::Inertial1 del_%d;", dn.id);
-        } else if (dn.is_strength) {
+        bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
+        bool use_vec8 = !dn.is_real && ((dn.drv_slot >= 0 && !is_wired) || nx.store_vec8);
+        if (dn.is_real) {
+            out.line("ivl_rt::InertialReal del_%d;", dn.id);
+        } else if (use_vec8) {
             out.line("ivl_rt::InertialVec8<%u> del_%d;", nx.width, dn.id);
+        } else if (dn.is_scalar_1bit) {
+            out.line("ivl_rt::Inertial1 del_%d;", dn.id);
         } else {
             out.line("ivl_rt::InertialVec<%u> del_%d;", nx.width, dn.id);
         }
@@ -590,6 +740,29 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                 out.line("if (__builtin_expect(dumper.var_flags[%d] == 1, 0)) { dumper.var_flags[%d] = 2; dumper.mark_dirty(%d); }",
                          vid, vid, vid);
             }
+            // Mark combinational fanout dirty BEFORE firing events so comb_sweep runs ahead of proc_t0
+            for (int32_t tid : opt.nex_comb_fanout[nx.id]) {
+                const CombNode& cn = opt.comb_nodes[tid];
+                if (cn.kind == CombKind::LOGIC && cn.drv_slot < 0) {
+                    const LogicInfo& lg = ir.logics[cn.obj_id];
+                    const NexInfo& onx = ir.nexuses[cn.out_nex];
+                    if (ivl_logic_type(lg.log) == IVL_LO_BUFZ && onx.is_forced && !onx.store_vec8 &&
+                        is_real == (onx.vtype == IVL_VT_REAL) && nx.width == onx.width) {
+                        out.line("set_n%d(%s);", cn.out_nex, new_expr);
+                        continue;
+                    }
+                }
+                out.line("mark_comb_dirty(%d);", tid);
+            }
+            // Mark delayed fanout dirty (evaluated in comb_sweep after same-delta/NBA inputs settle)
+            for (int32_t did : opt.nex_delayed_fanout[nx.id]) {
+                out.line("mark_del_dirty(%d);", did);
+            }
+            // FastGate1Engine input boundary (NEVER for fg1_driven!)
+            if (!nx.fg1_driven && nx.fg1_wire >= 0) {
+                out.line("fg1.set_wire_from_sim(%d, (%s).bit0());", nx.fg1_wire, new_expr);
+                out.line("if (!comb_sweep_queued) { comb_sweep_queued = true; sched.push_active(comb_sweep_cb); }");
+            }
             // Fire edge / anyedge events
             if (!opt.nex_events[nx.id].empty()) {
                 if (!is_real) {
@@ -612,19 +785,6 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                     }
                 }
             }
-            // Mark combinational fanout dirty
-            for (int32_t tid : opt.nex_comb_fanout[nx.id]) {
-                out.line("mark_comb_dirty(%d);", tid);
-            }
-            // Mark delayed fanout dirty (evaluated in comb_sweep after same-delta/NBA inputs settle)
-            for (int32_t did : opt.nex_delayed_fanout[nx.id]) {
-                out.line("mark_del_dirty(%d);", did);
-            }
-            // FastGate1Engine input boundary (NEVER for fg1_driven!)
-            if (!nx.fg1_driven && nx.fg1_wire >= 0) {
-                out.line("fg1.set_wire_from_sim(%d, (%s).bit0());", nx.fg1_wire, new_expr);
-                out.line("if (!comb_sweep_queued) { comb_sweep_queued = true; sched.push_active(comb_sweep_cb); }");
-            }
             // Structural FFs
             for (int32_t fid : opt.nex_ff_clk[nx.id]) {
                 const LpmInfo& flp = ir.lpms[fid];
@@ -642,6 +802,11 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
 
         out.line("%s void set_n%d(%s _nv) {", large_netlist ? "__attribute__((noinline))" : "inline", nx.id, ptype.c_str());
         out.indent++;
+        bool clamp_bool = (!is_real && nx.vtype == IVL_VT_BOOL);
+        if (clamp_bool) {
+            out.line("auto _cv = _nv.cast_bool();");
+        }
+        const char* in_val = clamp_bool ? "_cv" : "_nv";
         if (nx.is_forced) {
             if (is_real) {
                 out.line("unf_%d = _nv;", nx.id);
@@ -650,7 +815,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                 out.line("double _ov = n%d; n%d = _eff;", nx.id, nx.id);
                 emit_propagate("_ov", "_eff");
             } else {
-                out.line("unf_%d = _nv;", nx.id);
+                out.line("unf_%d = %s;", nx.id, in_val);
                 out.line("auto _eff = ivl_rt::apply_force_mask(unf_%d, fval_%d, fmask_%d);", nx.id, nx.id, nx.id);
                 out.line("if (_eff.eeq(n%d)) return;", nx.id);
                 out.line("auto _ov = n%d; n%d = _eff;", nx.id, nx.id);
@@ -662,20 +827,60 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                 out.line("double _ov = n%d; n%d = _nv;", nx.id, nx.id);
                 emit_propagate("_ov", "_nv");
             } else {
-                out.line("if (_nv.eeq(n%d)) return;", nx.id);
-                out.line("auto _ov = n%d; n%d = _nv;", nx.id, nx.id);
-                emit_propagate("_ov", "_nv");
+                out.line("if (%s.eeq(n%d)) return;", in_val, nx.id);
+                out.line("auto _ov = n%d; n%d = %s;", nx.id, nx.id, in_val);
+                emit_propagate("_ov", in_val);
             }
         }
         out.indent--;
         out.line("}");
 
-        if (nx.is_forced && !is_real) {
+        if (!is_real && nx.store_vec8) {
+            out.line("void set_s8_%d(const ivl_rt::Vec8<%u>& _v8) {", nx.id, nx.width);
+            out.indent++;
+            out.line("bool _s8chg = !_v8.eeq(s8_%d);", nx.id);
+            out.line("if (_s8chg) s8_%d = _v8;", nx.id);
+            out.line("auto _old_n = n%d;", nx.id);
+            out.line("set_n%d(_v8.reduce4());", nx.id);
+            if (!opt.nex_comb_fanout[nx.id].empty() || !opt.nex_delayed_fanout[nx.id].empty()) {
+                out.line("if (_s8chg && _old_n.eeq(n%d)) {", nx.id);
+                out.indent++;
+                for (int32_t tid : opt.nex_comb_fanout[nx.id]) {
+                    out.line("mark_comb_dirty(%d);", tid);
+                }
+                for (int32_t did : opt.nex_delayed_fanout[nx.id]) {
+                    out.line("mark_del_dirty(%d);", did);
+                }
+                out.indent--;
+                out.line("}");
+            }
+            out.indent--;
+            out.line("}");
+        }
+
+        if (nx.is_forced && is_real) {
+            out.line("void force_n%d(double _fv) {", nx.id);
+            out.indent++;
+            out.line("fval_%d = _fv; fmask_%d = true;", nx.id, nx.id);
+            out.line("set_n%d(unf_%d);", nx.id, nx.id);
+            out.indent--;
+            out.line("}");
+            out.line("void release_n%d(bool _is_reg) {", nx.id);
+            out.indent++;
+            out.line("if (_is_reg) unf_%d = n%d;", nx.id, nx.id);
+            out.line("fmask_%d = false; set_n%d(unf_%d);", nx.id, nx.id, nx.id);
+            out.indent--;
+            out.line("}");
+        } else if (nx.is_forced && !is_real) {
             out.line("template <unsigned PW>");
             out.line("void force_n%d(const ivl_rt::Vec4<PW>& _fv, int64_t _off, bool _oxz) {", nx.id);
             out.indent++;
             out.line("if (_oxz) return;");
-            out.line("ivl_rt::part_assign<PW>(fval_%d, _off, false, _fv);", nx.id);
+            if (clamp_bool) {
+                out.line("ivl_rt::part_assign<PW>(fval_%d, _off, false, _fv.cast_bool());", nx.id);
+            } else {
+                out.line("ivl_rt::part_assign<PW>(fval_%d, _off, false, _fv);", nx.id);
+            }
             out.line("ivl_rt::set_force_mask_bits<%u>(fmask_%d, _off, PW, true);", nx.width, nx.id);
             out.line("auto _eff = ivl_rt::apply_force_mask(unf_%d, fval_%d, fmask_%d);", nx.id, nx.id, nx.id);
             out.line("if (_eff.eeq(n%d)) return;", nx.id);
@@ -730,121 +935,61 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             } else if (nx.stype == IVL_SIT_TRI1) {
                 out.line("_r = _r.apply_hiz_default(ivl_rt::make_scalar8(ivl_rt::BIT4_1, 5, 5));");
             }
-            out.line("set_n%d(_r.reduce4());", nx.id);
+            if (nx.store_vec8) {
+                out.line("set_s8_%d(_r);", nx.id);
+            } else {
+                out.line("set_n%d(_r.reduce4());", nx.id);
+            }
         }
         out.indent--;
         out.line("}");
     }
 
-    // 12. Emit delayed node eval_del_<did>() and commit_del_<did>()
-    for (const auto& dn : opt.delayed_nodes) {
-        const NexInfo& nx = ir.nexuses[dn.out_nex];
-        bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
-
-        // Compute commit callback
-        out.line("%s static void commit_del_%d(void* _s, uint32_t, uint32_t _gen) {",
-                 large_netlist ? "__attribute__((noinline))" : "", dn.id);
+    // 12. Emit chunked delayed node commit callbacks & compact inline del_chunk_<ch>()
+    const size_t DCHUNK = 512;
+    size_t ndchunks = (ndel + DCHUNK - 1) / DCHUNK;
+    for (size_t ch = 0; ch < ndchunks; ++ch) {
+        size_t lo = ch * DCHUNK;
+        size_t hi = std::min(ndel, lo + DCHUNK);
+        out.line("__attribute__((noinline)) static void commit_del_chunk_%zu(void* _s, uint32_t _did, uint32_t _gen) {", ch);
         out.indent++;
         out.line("Sim* self = static_cast<Sim*>(_s);");
-        out.line("if (_gen != self->del_%d.gen) return;", dn.id);
-        out.line("self->del_%d.active = 0;", dn.id);
-        if (dn.is_scalar_1bit && !dn.is_strength) {
-            if (dn.drv_slot >= 0) {
-                out.line("self->drv_%d_%d = ivl_rt::Vec4<1>::from_bit4(self->del_%d.pending);", dn.out_nex, dn.drv_slot, dn.id);
-                out.line("self->eval_resolv_%d();", dn.out_nex);
+        out.line("switch (_did) {");
+        for (size_t d = lo; d < hi; ++d) {
+            const DelayedNode& dn = opt.delayed_nodes[d];
+            const NexInfo& nx = ir.nexuses[dn.out_nex];
+            bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
+            bool use_vec8 = !dn.is_real && ((dn.drv_slot >= 0 && !is_wired) || nx.store_vec8);
+            std::string act;
+            if (dn.is_real) {
+                act = "self->set_n" + std::to_string(dn.out_nex) + "(self->del_" + std::to_string(dn.id) + ".pending);";
+            } else if (use_vec8) {
+                if (dn.drv_slot >= 0) {
+                    act = "self->drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot) +
+                          " = self->del_" + std::to_string(dn.id) + ".pending; self->eval_resolv_" + std::to_string(dn.out_nex) + "();";
+                } else {
+                    act = "self->set_s8_" + std::to_string(dn.out_nex) + "(self->del_" + std::to_string(dn.id) + ".pending);";
+                }
+            } else if (dn.is_scalar_1bit) {
+                if (dn.drv_slot >= 0) {
+                    act = "self->drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot) +
+                          " = ivl_rt::Vec4<1>::from_bit4(self->del_" + std::to_string(dn.id) + ".pending); self->eval_resolv_" + std::to_string(dn.out_nex) + "();";
+                } else {
+                    act = "self->set_n" + std::to_string(dn.out_nex) + "(ivl_rt::Vec4<1>::from_bit4(self->del_" + std::to_string(dn.id) + ".pending));";
+                }
             } else {
-                out.line("self->set_n%d(ivl_rt::Vec4<1>::from_bit4(self->del_%d.pending));", dn.out_nex, dn.id);
+                if (dn.drv_slot >= 0) {
+                    act = "self->drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot) +
+                          " = self->del_" + std::to_string(dn.id) + ".pending; self->eval_resolv_" + std::to_string(dn.out_nex) + "();";
+                } else {
+                    act = "self->set_n" + std::to_string(dn.out_nex) + "(self->del_" + std::to_string(dn.id) + ".pending);";
+                }
             }
-        } else if (dn.is_strength) {
-            if (dn.drv_slot >= 0) {
-                out.line("self->drv_%d_%d = self->del_%d.pending;", dn.out_nex, dn.drv_slot, dn.id);
-                out.line("self->eval_resolv_%d();", dn.out_nex);
-            } else {
-                out.line("self->set_n%d(self->del_%d.pending.reduce4());", dn.out_nex, dn.id);
-            }
-        } else {
-            if (dn.drv_slot >= 0) {
-                out.line("self->drv_%d_%d = self->del_%d.pending;", dn.out_nex, dn.drv_slot, dn.id);
-                out.line("self->eval_resolv_%d();", dn.out_nex);
-            } else {
-                out.line("self->set_n%d(self->del_%d.pending);", dn.out_nex, dn.id);
-            }
+            out.line("case %zu: if (_gen == self->del_%d.gen) { self->del_%d.active = 0; %s } break;",
+                     d, dn.id, dn.id, act.c_str());
         }
-        out.indent--;
+        out.line("default: break;");
         out.line("}");
-
-        // Compute eval_del_<did>()
-        out.line("%s void eval_del_%d() {", large_netlist ? "__attribute__((noinline))" : "", dn.id);
-        out.indent++;
-        std::string val_expr;
-        if (dn.kind == DelayedKind::LOGIC) {
-            const LogicInfo& l = ir.logics[dn.obj_id];
-            val_expr = dn.is_strength ? emit_logic_vec8_expr(ir, opt, l) : emit_logic_vec4_expr(ir, opt, l);
-        } else if (dn.kind == DelayedKind::LPM) {
-            const LpmInfo& lp = ir.lpms[dn.obj_id];
-            std::string e4 = emit_lpm_expr(ir, opt, lp);
-            val_expr = dn.is_strength
-                ? ("ivl_rt::Vec8<" + std::to_string(nx.width) + ">::from_vec4(" + e4 + ", " +
-                   std::to_string(lp.str0) + ", " + std::to_string(lp.str1) + ")")
-                : e4;
-        } else {
-            const ConstInfo& c = ir.consts[dn.obj_id];
-            std::string e4 = vec4_lit_from_bits(ivl_const_bits(c.con), ivl_const_width(c.con));
-            val_expr = dn.is_strength
-                ? ("ivl_rt::Vec8<" + std::to_string(nx.width) + ">::from_vec4(" + e4 + ", " +
-                   std::to_string(c.str0) + ", " + std::to_string(c.str1) + ")")
-                : e4;
-        }
-
-        if (dn.is_scalar_1bit && !dn.is_strength) {
-            out.line("uint8_t _nv = (%s).bit0();", val_expr.c_str());
-            std::string cur_e = (dn.drv_slot >= 0)
-                ? ("drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot) + ".bit0()")
-                : ("n" + std::to_string(dn.out_nex) + ".bit0()");
-            out.line("uint8_t _cv = %s;", cur_e.c_str());
-            out.line("if (_nv == _cv) { del_%d.gen++; del_%d.active = 0; return; }", dn.id, dn.id);
-            out.line("if (del_%d.active && _nv == del_%d.pending) return;", dn.id, dn.id);
-            std::string d_expr = emit_delay_select_expr(ir, dn.delay, "_cv", "_nv", true);
-            out.line("uint64_t _d = %s;", d_expr.c_str());
-            std::string z_act = (dn.drv_slot >= 0)
-                ? ("drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot) +
-                   " = ivl_rt::Vec4<1>::from_bit4(_nv); eval_resolv_" + std::to_string(dn.out_nex) + "()")
-                : ("set_n" + std::to_string(dn.out_nex) + "(ivl_rt::Vec4<1>::from_bit4(_nv))");
-            out.line("if (_d == 0) { del_%d.gen++; del_%d.active = 0; %s; return; }",
-                     dn.id, dn.id, z_act.c_str());
-            out.line("uint32_t _g = ++del_%d.gen; del_%d.pending = _nv; del_%d.active = 1;", dn.id, dn.id, dn.id);
-            out.line("sched.schedule_at(_d, commit_del_%d, 0, _g, ivl_rt::REG_ACTIVE);", dn.id);
-        } else {
-            out.line("auto _nv = %s;", val_expr.c_str());
-            if (dn.drv_slot >= 0) {
-                std::string cur_e = "drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot);
-                out.line("if (_nv.eeq(%s)) { del_%d.gen++; del_%d.active = 0; return; }", cur_e.c_str(), dn.id, dn.id);
-            } else if (dn.is_strength) {
-                out.line("if (_nv.reduce4().eeq(n%d)) { del_%d.gen++; del_%d.active = 0; return; }", dn.out_nex, dn.id, dn.id);
-            } else {
-                out.line("if (_nv.eeq(n%d)) { del_%d.gen++; del_%d.active = 0; return; }", dn.out_nex, dn.id, dn.id);
-            }
-            out.line("if (del_%d.active && _nv.eeq(del_%d.pending)) return;", dn.id, dn.id);
-            std::string d_expr;
-            if (dn.is_scalar_1bit && dn.is_strength) {
-                out.line("uint8_t _nb4 = ivl_rt::scalar8_to_bit4(_nv.s[0]);");
-                d_expr = emit_delay_select_expr(ir, dn.delay, "_nb4", "_nb4", true);
-            } else {
-                d_expr = emit_delay_select_expr(ir, dn.delay, "_nv", "_nv", false);
-            }
-            out.line("uint64_t _d = %s;", d_expr.c_str());
-            std::string z_act = (dn.drv_slot >= 0)
-                ? ("drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot) +
-                   " = _nv; eval_resolv_" + std::to_string(dn.out_nex) + "()")
-                : (dn.is_strength
-                       ? ("set_n" + std::to_string(dn.out_nex) + "(_nv.reduce4())")
-                       : ("set_n" + std::to_string(dn.out_nex) + "(_nv)"));
-            out.line("if (_d == 0) { del_%d.gen++; del_%d.active = 0; %s; return; }",
-                     dn.id, dn.id, z_act.c_str());
-            out.line("uint32_t _g = ++del_%d.gen; del_%d.pending = _nv; del_%d.active = 1;", dn.id, dn.id, dn.id);
-            out.line("sched.schedule_at(_d, commit_del_%d, 0, _g, ivl_rt::REG_ACTIVE);", dn.id);
-        }
-        (void)is_wired;
         out.indent--;
         out.line("}");
     }
@@ -866,6 +1011,16 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                      nex_read_expr(ir, lp.aset_nex).c_str(), lp.out_nex, aval.c_str());
         }
         out.line("if (!_clk) return;");
+        if (lp.sclr_nex >= 0) {
+            out.line("if (%s.is_true()) { set_n%d(%s::zero()); return; }",
+                     nex_read_expr(ir, lp.sclr_nex).c_str(), lp.out_nex, vec4_type(onx.width).c_str());
+        }
+        if (lp.sset_nex >= 0) {
+            ivl_expr_t sv = ivl_lpm_sset_value(lp.lpm);
+            std::string sval = sv ? emit_expr_vec4(ir, sv, -1) : (vec4_type(onx.width) + "::from_u64(~0ULL)");
+            out.line("if (%s.is_true()) { set_n%d(%s); return; }",
+                     nex_read_expr(ir, lp.sset_nex).c_str(), lp.out_nex, sval.c_str());
+        }
         if (lp.en_nex >= 0) {
             out.line("if (!%s.is_true()) return;", nex_read_expr(ir, lp.en_nex).c_str());
         }
@@ -906,15 +1061,27 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
         out.line("static constexpr ivl_rt::Gate1Desc kGates[%zu] = {", opt.fg1_gates.size());
         for (size_t gi = 0; gi < opt.fg1_gates.size(); ++gi) {
             const Fg1GateIR& g = opt.fg1_gates[gi];
-            out.line("  {ivl_rt::Gate1Op(%u), %u, %u, %u, %u, %u, %u, %d, %uU, {%uU,%uU,%uU,%uU}, %lluULL, %lluULL, %lluULL},",
-                     unsigned(g.op), unsigned(g.n_in), unsigned(g.str0), unsigned(g.str1),
-                     unsigned(g.is_strength), unsigned(g.is_uniform), unsigned(g.drv_slot),
-                     g.resolv_idx, g.out_wire, g.in[0], g.in[1], g.in[2], g.in[3],
+            out.line("  {ivl_rt::Gate1Op(%u), %u, %u, %u, %u, %u, %u, %d, %uU, %uU, %lluULL, %lluULL, %lluULL},",
+                     unsigned(g.op), unsigned(g.str0), unsigned(g.str1),
+                     unsigned(g.is_strength), unsigned(g.is_uniform), unsigned(g.n_in),
+                     unsigned(g.drv_slot), g.resolv_idx, g.out_wire, g.in_off,
                      static_cast<unsigned long long>(g.d_rise),
                      static_cast<unsigned long long>(g.d_fall),
                      static_cast<unsigned long long>(g.d_decay));
         }
         out.line("};");
+        if (!opt.fg1_gate_in.empty()) {
+            out.line("static constexpr uint32_t kGateIn[%zu] = {", opt.fg1_gate_in.size());
+            for (size_t i = 0; i < opt.fg1_gate_in.size(); i += 16) {
+                std::ostringstream row;
+                row << "  ";
+                for (size_t j = i; j < std::min(opt.fg1_gate_in.size(), i + 16); ++j) {
+                    row << opt.fg1_gate_in[j] << "U,";
+                }
+                out.line("%s", row.str().c_str());
+            }
+            out.line("};");
+        }
         if (!opt.fg1_resolv.empty()) {
             out.line("static constexpr ivl_rt::Resolv1Desc kResolv[%zu] = {", opt.fg1_resolv.size());
             for (const auto& r : opt.fg1_resolv) {
@@ -977,8 +1144,9 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             }
             out.line("};");
         }
-        out.line("fg1.init(kGates, %zuU, %s, %zuU, %zuU, kFanOff, %s, kWireBridge, %zuU, kInitB1, %s, fg1_commit_cb, fg1_sweep_cb, fg1_bridge_cb);",
+        out.line("fg1.init(kGates, %zuU, %s, %s, %zuU, %zuU, kFanOff, %s, kWireBridge, %zuU, kInitB1, %s, fg1_commit_cb, fg1_sweep_cb, fg1_bridge_cb);",
                  opt.fg1_gates.size(),
+                 opt.fg1_gate_in.empty() ? "nullptr" : "kGateIn",
                  opt.fg1_resolv.empty() ? "nullptr" : "kResolv", opt.fg1_resolv.size(),
                  opt.fg1_init_drv_s8.size(),
                  opt.fg1_fan_gates.empty() ? "nullptr" : "kFanGates",
@@ -992,6 +1160,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             }
         }
         out.line("fg1.eval_all_init(this, sched);");
+        out.line("if (fg1.has_dirty()) fg1.sweep(this, sched);");
         out.indent--;
         out.line("}");
     } else {
@@ -1028,6 +1197,8 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                     if (opt.nex_resolv_topo[cn.out_nex] >= 0) {
                         out.line("mark_comb_dirty(%d);", opt.nex_resolv_topo[cn.out_nex]);
                     }
+                } else if (onx.store_vec8) {
+                    out.line("set_s8_%d(%s);", cn.out_nex, emit_logic_vec8_expr(ir, opt, l).c_str());
                 } else {
                     out.line("set_n%d(%s);", cn.out_nex, emit_logic_vec4_expr(ir, opt, l).c_str());
                 }
@@ -1041,19 +1212,16 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                              cn.out_nex, base, pw, struct_nex_read(ir, opt, lp.in_nex[0]).c_str(), cn.out_nex);
                 } else {
                     bool is_wired = (onx.stype == IVL_SIT_TRIAND || onx.stype == IVL_SIT_TRIOR);
-                    std::string expr = emit_lpm_expr(ir, opt, lp);
                     if (cn.drv_slot >= 0) {
-                        if (is_wired) {
-                            out.line("drv_%d_%d = %s;", cn.out_nex, cn.drv_slot, expr.c_str());
-                        } else {
-                            out.line("drv_%d_%d = ivl_rt::Vec8<%u>::from_vec4(%s, %u, %u);",
-                                     cn.out_nex, cn.drv_slot, onx.width, expr.c_str(), lp.str0, lp.str1);
-                        }
+                        std::string expr = is_wired ? emit_lpm_expr(ir, opt, lp) : emit_lpm_vec8_expr(ir, opt, lp);
+                        out.line("drv_%d_%d = %s;", cn.out_nex, cn.drv_slot, expr.c_str());
                         if (opt.nex_resolv_topo[cn.out_nex] >= 0) {
                             out.line("mark_comb_dirty(%d);", opt.nex_resolv_topo[cn.out_nex]);
                         }
+                    } else if (onx.store_vec8) {
+                        out.line("set_s8_%d(%s);", cn.out_nex, emit_lpm_vec8_expr(ir, opt, lp).c_str());
                     } else {
-                        out.line("set_n%d(%s);", cn.out_nex, expr.c_str());
+                        out.line("set_n%d(%s);", cn.out_nex, emit_lpm_expr(ir, opt, lp).c_str());
                     }
                 }
             }
@@ -1065,8 +1233,6 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
         out.line("}");
     }
 
-    const size_t DCHUNK = 512;
-    size_t ndchunks = (ndel + DCHUNK - 1) / DCHUNK;
     for (size_t ch = 0; ch < ndchunks; ++ch) {
         size_t lo = ch * DCHUNK;
         size_t hi = std::min(ndel, lo + DCHUNK);
@@ -1074,8 +1240,101 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
         out.indent++;
         out.line("switch (_did) {");
         for (size_t d = lo; d < hi; ++d) {
-            out.line("case %zu: eval_del_%zu(); break;", d, d);
+            const DelayedNode& dn = opt.delayed_nodes[d];
+            const NexInfo& nx = ir.nexuses[dn.out_nex];
+            bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
+            bool use_vec8 = !dn.is_real && ((dn.drv_slot >= 0 && !is_wired) || nx.store_vec8);
+
+            std::string val_expr;
+            if (dn.kind == DelayedKind::LOGIC) {
+                const LogicInfo& l = ir.logics[dn.obj_id];
+                val_expr = use_vec8 ? emit_logic_vec8_expr(ir, opt, l) : emit_logic_vec4_expr(ir, opt, l);
+            } else if (dn.kind == DelayedKind::LPM) {
+                const LpmInfo& lp = ir.lpms[dn.obj_id];
+                val_expr = use_vec8 ? emit_lpm_vec8_expr(ir, opt, lp) : emit_lpm_expr(ir, opt, lp);
+            } else {
+                const ConstInfo& c = ir.consts[dn.obj_id];
+                if (dn.is_real) {
+                    val_expr = format_real_lit(ivl_const_real(c.con));
+                } else {
+                    std::string e4 = vec4_lit_from_bits(ivl_const_bits(c.con), ivl_const_width(c.con));
+                    val_expr = use_vec8
+                        ? ("ivl_rt::Vec8<" + std::to_string(nx.width) + ">::from_vec4(" + e4 + ", " +
+                           std::to_string(c.str0) + ", " + std::to_string(c.str1) + ")")
+                        : e4;
+                }
+            }
+
+            std::string dr_s, df_s, dd_s;
+            out.line("case %zu: {", d);
+            out.indent++;
+            if (dn.delay.is_const) {
+                dr_s = std::to_string(dn.delay.rise) + "ULL";
+                df_s = std::to_string(dn.delay.fall) + "ULL";
+                dd_s = std::to_string(dn.delay.decay) + "ULL";
+            } else {
+                uint64_t scale = 1;
+                for (int k = 0; k < dn.delay.scope_units - ir.time_precision; ++k) scale *= 10ULL;
+                out.line("uint64_t _dr = %s;", emit_delay_expr_u64(ir, dn.delay.rise_expr, scale).c_str());
+                if (dn.delay.fall_expr == dn.delay.rise_expr) {
+                    dr_s = "_dr"; df_s = "_dr";
+                    if (dn.delay.has_explicit_decay) {
+                        out.line("uint64_t _dd = %s;", emit_delay_expr_u64(ir, dn.delay.decay_expr, scale).c_str());
+                        dd_s = "_dd";
+                    } else {
+                        dd_s = "_dr";
+                    }
+                } else {
+                    out.line("uint64_t _df = %s;", emit_delay_expr_u64(ir, dn.delay.fall_expr, scale).c_str());
+                    dr_s = "_dr"; df_s = "_df";
+                    if (dn.delay.has_explicit_decay) {
+                        out.line("uint64_t _dd = %s;", emit_delay_expr_u64(ir, dn.delay.decay_expr, scale).c_str());
+                        dd_s = "_dd";
+                    } else {
+                        dd_s = "(_dr < _df ? _dr : _df)";
+                    }
+                }
+            }
+
+            if (dn.is_real) {
+                out.line("double _nv = %s;", val_expr.c_str());
+                out.line("if (ivl_rt::eval_inertial_real(del_%d, _nv, n%d, %s, %s, %s, sched, commit_del_chunk_%zu, %uU)) set_n%d(_nv);",
+                         dn.id, dn.out_nex, dr_s.c_str(), df_s.c_str(), dd_s.c_str(), ch, unsigned(dn.id), dn.out_nex);
+            } else if (use_vec8) {
+                std::string cv = (dn.drv_slot >= 0)
+                    ? ("drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot))
+                    : ("s8_" + std::to_string(dn.out_nex));
+                std::string zact = (dn.drv_slot >= 0)
+                    ? ("drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot) + " = _nv; eval_resolv_" + std::to_string(dn.out_nex) + "();")
+                    : ("set_s8_" + std::to_string(dn.out_nex) + "(_nv);");
+                out.line("auto _nv = %s;", val_expr.c_str());
+                out.line("if (ivl_rt::eval_inertial_vec8(del_%d, _nv, %s, %s, %s, %s, sched, commit_del_chunk_%zu, %uU)) { %s }",
+                         dn.id, cv.c_str(), dr_s.c_str(), df_s.c_str(), dd_s.c_str(), ch, unsigned(dn.id), zact.c_str());
+            } else if (dn.is_scalar_1bit) {
+                std::string cv = (dn.drv_slot >= 0)
+                    ? ("drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot) + ".bit0()")
+                    : ("n" + std::to_string(dn.out_nex) + ".bit0()");
+                std::string zact = (dn.drv_slot >= 0)
+                    ? ("drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot) + " = ivl_rt::Vec4<1>::from_bit4(_nv); eval_resolv_" + std::to_string(dn.out_nex) + "();")
+                    : ("set_n" + std::to_string(dn.out_nex) + "(ivl_rt::Vec4<1>::from_bit4(_nv));");
+                out.line("uint8_t _nv = (%s).bit0();", val_expr.c_str());
+                out.line("if (ivl_rt::eval_inertial_1(del_%d, _nv, %s, %s, %s, %s, sched, commit_del_chunk_%zu, %uU)) { %s }",
+                         dn.id, cv.c_str(), dr_s.c_str(), df_s.c_str(), dd_s.c_str(), ch, unsigned(dn.id), zact.c_str());
+            } else {
+                std::string cv = (dn.drv_slot >= 0)
+                    ? ("drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot))
+                    : ("n" + std::to_string(dn.out_nex));
+                std::string zact = (dn.drv_slot >= 0)
+                    ? ("drv_" + std::to_string(dn.out_nex) + "_" + std::to_string(dn.drv_slot) + " = _nv; eval_resolv_" + std::to_string(dn.out_nex) + "();")
+                    : ("set_n" + std::to_string(dn.out_nex) + "(_nv);");
+                out.line("auto _nv = %s;", val_expr.c_str());
+                out.line("if (ivl_rt::eval_inertial_vec4(del_%d, _nv, %s, %s, %s, %s, sched, commit_del_chunk_%zu, %uU)) { %s }",
+                         dn.id, cv.c_str(), dr_s.c_str(), df_s.c_str(), dd_s.c_str(), ch, unsigned(dn.id), zact.c_str());
+            }
+            out.line("break; }");
+            out.indent--;
         }
+        out.line("default: break;");
         out.line("}");
         out.indent--;
         out.line("}");
@@ -1202,6 +1461,8 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             out.line("if (fc_link_%d != %d) return;", dst.nex_id, dl.id);
             if (!dst.is_real) {
                 out.line("force_n%d(%s, 0, false);", dst.nex_id, nex_read_expr(ir, dl.src_nex).c_str());
+            } else {
+                out.line("force_n%d(%s);", dst.nex_id, nex_read_expr(ir, dl.src_nex).c_str());
             }
         } else {
             out.line("if (ca_link_%d != %d) return;", dst.nex_id, dl.id);

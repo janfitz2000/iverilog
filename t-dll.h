@@ -387,7 +387,7 @@ struct ivl_lpm_s {
       unsigned lineno;
 	// Value returned by ivl_lpm_width;
       unsigned width;
-      ivl_expr_t delay[3];
+      ivl_expr_t delay[3] = {nullptr, nullptr, nullptr};
 
       union {
 	    struct ivl_lpm_ff_s {

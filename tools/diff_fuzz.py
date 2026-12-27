@@ -7,7 +7,11 @@ Generates deterministic seeded IEEE 1364-2005 Verilog testbenches exercising:
 - Multi-driver tri/wand/wor nets with strong/pull/weak strengths and bufif1
 - Inertial #delay pulse rejection vs transport NBA <= #delay
 - Procedural force/release and assign/deassign on nets and regs (full + part-selects)
-- Narrow (1/8/32/64-bit) and wide (96/128/256-bit) vectors
+- Narrow (1/8/32/64-bit) and wide (96/128/192/256-bit) vectors
+- $random (seeded/unseeded), $urandom, always @(q_unassigned) non-firing at t=0
+- Part-select continuous assign with mixed drive strengths and #(rise, fall, decay)
+- %t with $realtime and $timeformat(-9, 2, " ns", 12)
+- Early $finish(0) followed by $display("SHOULD_NOT_RUN") and recursive function automatic
 - VCD ($dumpvars) canonical value-trace equivalence and FST (-fst) smoke verification
 """
 import argparse
@@ -41,6 +45,8 @@ def gen_testbench(seed, dump_path):
     d_nba = rng.choice([1, 2, 3])
     sel_a = rand_lit(rng, 4)
     sel_b = rand_lit(rng, 4)
+    n_fact = rng.randint(1, 10)
+    rseed_init = (seed * 1103515245 + 12345) & 0x7FFFFFFF
 
     lines = [
         "`timescale 1ns/1ps",
@@ -48,13 +54,28 @@ def gen_testbench(seed, dump_path):
         f"  reg [{w_nar-1}:0] a, b, r_nba, r_cassign;",
         f"  reg [{w_wid-1}:0] wa, wb, wr_nba;",
         "  reg [3:0] sel;",
+        "  reg [3:0] q_unassigned;",
         "  reg en1, en2, drv1, drv2;",
         "  wire [7:0] w_tri;",
         "  wand [7:0] w_and;",
         "  wor  [7:0] w_or;",
+        "  wire [7:0] w_ps_str;",
+        "  wire [7:0] w_rfd;",
         f"  wire [{w_nar-1}:0] w_sum, w_mul, w_blend, w_del, w_xor;",
         f"  wire [{w_wid-1}:0] w_wide_sum, w_wide_xor, w_wide_del;",
         "  wire w_bufif, w_eq, w_ne;",
+        "  integer rseed, rnd_s1, rnd_s2, rnd_u;",
+        "  reg [31:0] urnd_s, urnd_u, fact_res;",
+        "",
+        "  function automatic [31:0] fact;",
+        "    input [3:0] n;",
+        "    begin",
+        "      if (n <= 4'd1)",
+        "        fact = 32'd1;",
+        "      else",
+        "        fact = n * fact(n - 4'd1);",
+        "    end",
+        "  endfunction",
         "",
         f"  assign w_sum = a + b;",
         f"  assign w_mul = a * b;",
@@ -71,10 +92,18 @@ def gen_testbench(seed, dump_path):
         "  bufif1 (weak0, strong1) u_bf2 (w_bufif, drv2, en2);",
         "  assign (strong0, pull1) w_tri = en1 ? a[7:0] : 8'bz;",
         "  assign (weak0, strong1) w_tri = en2 ? b[7:0] : 8'bz;",
+        "  assign (strong0, strong1) w_ps_str = en1 ? a[7:0] : 8'bz;",
+        "  assign (weak0, weak1) w_ps_str[3:0] = en2 ? b[3:0] : 4'bz;",
+        "  assign #(2, 3, 1) w_rfd = en1 ? a[7:0] : (en2 ? b[7:0] : 8'bz);",
         "  assign w_and = a[7:0];",
         "  assign w_and = b[7:0];",
         "  assign w_or  = a[7:0];",
         "  assign w_or  = b[7:0];",
+        "",
+        "  // Verify unassigned reg event control does NOT spuriously fire at time 0",
+        "  always @(q_unassigned) begin",
+        '    $display("ERR_UNASSIGNED_FIRED");',
+        "  end",
         "",
         "  reg [3:0] cz_out, cx_out;",
         "  always @(*) begin",
@@ -92,8 +121,18 @@ def gen_testbench(seed, dump_path):
         "  end",
         "",
         "  initial begin",
+        '    $timeformat(-9, 2, " ns", 12);',
         f'    $dumpfile("{dump_path}");',
         "    $dumpvars(0, tb);",
+        f"    rseed = 32'd{rseed_init};",
+        "    rnd_s1 = $random(rseed);",
+        "    rnd_s2 = $random(rseed);",
+        "    rnd_u  = $random;",
+        "    urnd_s = $urandom(rseed);",
+        "    urnd_u = $urandom;",
+        f"    fact_res = fact(4'd{n_fact});",
+        '    $display("INIT rnd=%0d,%0d,%0d urnd=%0d,%0d fact(%0d)=%0d", rnd_s1, rnd_s2, rnd_u, urnd_s, urnd_u, '
+        f"4'd{n_fact}, fact_res);",
         f"    a = {rand_lit(rng, w_nar)};",
         f"    b = {rand_lit(rng, w_nar)};",
         f"    wa = {rand_lit(rng, w_wid)};",
@@ -104,7 +143,9 @@ def gen_testbench(seed, dump_path):
         f"    sel = {sel_a};",
         f"    en1 = {rand_lit(rng, 1)}; en2 = {rand_lit(rng, 1)};",
         f"    drv1 = {rand_lit(rng, 1)}; drv2 = {rand_lit(rng, 1)};",
-        "    #1;",
+        "    #1.25;",
+        '    $display("RT %t", $realtime);',
+        "    #0.75;",
     ]
 
     for step in range(12):
@@ -138,9 +179,9 @@ def gen_testbench(seed, dump_path):
         lines.append("    #0;")
         lines.append(
             f'    $strobe("S{step} %t eq=%b ne=%b sum=%b mul=%b bl=%b del=%b '
-            f'tri=%b and=%b or=%b bf=%b cz=%h cx=%h nba=%b ca=%b wsum=%b wdel=%b wnba=%b", '
-            f"$time, w_eq, w_ne, w_sum, w_mul, w_blend, w_del, "
-            f"w_tri, w_and, w_or, w_bufif, cz_out, cx_out, r_nba, r_cassign, w_wide_sum, w_wide_del, wr_nba);"
+            f'tri=%b ps=%b rfd=%b and=%b or=%b bf=%b cz=%h cx=%h nba=%b ca=%b wsum=%b wdel=%b wnba=%b", '
+            f"$realtime, w_eq, w_ne, w_sum, w_mul, w_blend, w_del, "
+            f"w_tri, w_ps_str, w_rfd, w_and, w_or, w_bufif, cz_out, cx_out, r_nba, r_cassign, w_wide_sum, w_wide_del, wr_nba);"
         )
         lines.append(f"    #{d_in + 2};")
 
@@ -148,6 +189,7 @@ def gen_testbench(seed, dump_path):
         f"    sel = {sel_b};",
         "    #5;",
         "    $finish(0);",
+        '    $display("SHOULD_NOT_RUN");',
         "  end",
         "endmodule",
     ])

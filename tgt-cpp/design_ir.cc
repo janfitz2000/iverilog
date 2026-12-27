@@ -41,21 +41,29 @@ bool extract_const_u64(ivl_expr_t e, uint64_t& out) {
     }
 }
 
-DelaySpec extract_delay(ivl_expr_t r, ivl_expr_t f, ivl_expr_t d) {
+DelaySpec extract_delay(ivl_expr_t r, ivl_expr_t f, ivl_expr_t d, int scope_units) {
     DelaySpec ds;
+    ds.scope_units = scope_units;
     if (!r && !f && !d) return ds;
     ds.has_delay = true;
+    ds.has_explicit_decay = (d != nullptr);
     ds.rise_expr = r;
     ds.fall_expr = f ? f : r;
     ds.decay_expr = d ? d : ds.fall_expr;
     uint64_t vr = 0, vf = 0, vd = 0;
     if (extract_const_u64(ds.rise_expr, vr) &&
         extract_const_u64(ds.fall_expr, vf) &&
-        extract_const_u64(ds.decay_expr, vd)) {
+        (d == nullptr || extract_const_u64(ds.decay_expr, vd))) {
         ds.is_const = true;
         ds.rise = vr;
         ds.fall = vf;
-        ds.decay = vd;
+        if (d != nullptr) {
+            ds.decay = vd;
+        } else if (f != nullptr) {
+            ds.decay = std::min(vr, vf);
+        } else {
+            ds.decay = vr;
+        }
     } else {
         ds.is_const = false;
     }
@@ -82,6 +90,25 @@ std::string escape_c_string(const char* s) {
     return out;
 }
 
+std::string escape_c_string_len(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 32 && c < 127) out.push_back(char(c));
+        else {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\%03o", c);
+            out += buf;
+        }
+    }
+    return out;
+}
+
 std::string unescape_ivl_string(const char* s) {
     std::string out;
     if (!s) return out;
@@ -100,7 +127,8 @@ std::string unescape_ivl_string(const char* s) {
     return out;
 }
 
-bool stmt_can_suspend(ivl_statement_t st, const DesignIR& ir) {
+static bool stmt_can_suspend_impl(ivl_statement_t st, const DesignIR& ir,
+                                  std::unordered_set<ivl_scope_t>& visited) {
     if (!st) return false;
     switch (ivl_statement_type(st)) {
         case IVL_ST_DELAY:
@@ -113,40 +141,46 @@ bool stmt_can_suspend(ivl_statement_t st, const DesignIR& ir) {
         case IVL_ST_BLOCK: {
             unsigned n = ivl_stmt_block_count(st);
             for (unsigned i = 0; i < n; ++i) {
-                if (stmt_can_suspend(ivl_stmt_block_stmt(st, i), ir)) return true;
+                if (stmt_can_suspend_impl(ivl_stmt_block_stmt(st, i), ir, visited)) return true;
             }
             return false;
         }
         case IVL_ST_CONDIT:
-            return stmt_can_suspend(ivl_stmt_cond_true(st), ir) ||
-                   stmt_can_suspend(ivl_stmt_cond_false(st), ir);
+            return stmt_can_suspend_impl(ivl_stmt_cond_true(st), ir, visited) ||
+                   stmt_can_suspend_impl(ivl_stmt_cond_false(st), ir, visited);
         case IVL_ST_CASE:
         case IVL_ST_CASEX:
         case IVL_ST_CASEZ:
         case IVL_ST_CASER: {
             unsigned n = ivl_stmt_case_count(st);
             for (unsigned i = 0; i < n; ++i) {
-                if (stmt_can_suspend(ivl_stmt_case_stmt(st, i), ir)) return true;
+                if (stmt_can_suspend_impl(ivl_stmt_case_stmt(st, i), ir, visited)) return true;
             }
             return false;
         }
         case IVL_ST_FORLOOP:
-            return stmt_can_suspend(ivl_stmt_init_stmt(st), ir) ||
-                   stmt_can_suspend(ivl_stmt_sub_stmt(st), ir) ||
-                   stmt_can_suspend(ivl_stmt_step_stmt(st), ir);
+            return stmt_can_suspend_impl(ivl_stmt_init_stmt(st), ir, visited) ||
+                   stmt_can_suspend_impl(ivl_stmt_sub_stmt(st), ir, visited) ||
+                   stmt_can_suspend_impl(ivl_stmt_step_stmt(st), ir, visited);
         case IVL_ST_WHILE:
         case IVL_ST_DO_WHILE:
         case IVL_ST_REPEAT:
         case IVL_ST_FOREVER:
-            return stmt_can_suspend(ivl_stmt_sub_stmt(st), ir);
+            return stmt_can_suspend_impl(ivl_stmt_sub_stmt(st), ir, visited);
         case IVL_ST_UTASK: {
             ivl_scope_t sc = ivl_stmt_call(st);
             if (!sc) return false;
-            return stmt_can_suspend(ivl_scope_def(sc), ir);
+            if (!visited.insert(sc).second) return false;
+            return stmt_can_suspend_impl(ivl_scope_def(sc), ir, visited);
         }
         default:
             return false;
     }
+}
+
+bool stmt_can_suspend(ivl_statement_t st, const DesignIR& ir) {
+    std::unordered_set<ivl_scope_t> visited;
+    return stmt_can_suspend_impl(st, ir, visited);
 }
 
 int32_t DesignIR::find_canon_nex(int32_t id) const {
@@ -198,11 +232,17 @@ int32_t DesignIR::get_or_add_nex(ivl_nexus_t n) {
 
 void DesignIR::collect_scope(ivl_scope_t sc, int32_t parent_id) {
     int32_t sid = int32_t(scopes.size());
+    int scope_units = ivl_scope_time_units(sc);
     ScopeInfo si;
     si.id = sid;
     si.scope = sc;
     si.parent_id = parent_id;
     si.is_auto = (ivl_scope_is_auto(sc) != 0);
+    if (si.is_auto) {
+        si.auto_root_id = (parent_id >= 0 && scopes[parent_id].is_auto)
+                              ? scopes[parent_id].auto_root_id
+                              : sid;
+    }
     scopes.push_back(std::move(si));
     scope_map[sc] = sid;
 
@@ -292,8 +332,9 @@ void DesignIR::collect_scope(ivl_scope_t sc, int32_t parent_id) {
             }
         }
         if (sinfo.is_auto) {
-            if (sinfo.is_array) scopes[sid].auto_arrays.push_back(sig_id);
-            else scopes[sid].auto_sigs.push_back(sig_id);
+            int32_t root_sid = scopes[sid].auto_root_id;
+            if (sinfo.is_array) scopes[root_sid].auto_arrays.push_back(sig_id);
+            else scopes[root_sid].auto_sigs.push_back(sig_id);
         }
         sigs.push_back(sinfo);
         sig_map[sig] = sig_id;
@@ -319,7 +360,7 @@ void DesignIR::collect_scope(ivl_scope_t sc, int32_t parent_id) {
         li.log = log;
         li.str0 = uint8_t(ivl_logic_drive0(log));
         li.str1 = uint8_t(ivl_logic_drive1(log));
-        li.delay = extract_delay(ivl_logic_delay(log, 0), ivl_logic_delay(log, 1), ivl_logic_delay(log, 2));
+        li.delay = extract_delay(ivl_logic_delay(log, 0), ivl_logic_delay(log, 1), ivl_logic_delay(log, 2), scope_units);
         unsigned npins = ivl_logic_pins(log);
         if (npins > 0) li.out_nex = get_or_add_nex(ivl_logic_pin(log, 0));
         for (unsigned p = 1; p < npins; ++p) {
@@ -344,7 +385,9 @@ void DesignIR::collect_scope(ivl_scope_t sc, int32_t parent_id) {
         pi.lpm = lpm;
         pi.str0 = uint8_t(ivl_lpm_drive0(lpm));
         pi.str1 = uint8_t(ivl_lpm_drive1(lpm));
-        pi.delay = extract_delay(ivl_lpm_delay(lpm, 0), ivl_lpm_delay(lpm, 1), ivl_lpm_delay(lpm, 2));
+        if (ltype != IVL_LPM_FF && ltype != IVL_LPM_LATCH) {
+            pi.delay = extract_delay(ivl_lpm_delay(lpm, 0), ivl_lpm_delay(lpm, 1), ivl_lpm_delay(lpm, 2), scope_units);
+        }
         pi.out_nex = get_or_add_nex(ivl_lpm_q(lpm));
 
         switch (ltype) {
@@ -416,6 +459,8 @@ void DesignIR::collect_scope(ivl_scope_t sc, int32_t parent_id) {
                 if (ivl_lpm_enable(lpm)) pi.en_nex = get_or_add_nex(ivl_lpm_enable(lpm));
                 if (ivl_lpm_async_clr(lpm)) pi.aclr_nex = get_or_add_nex(ivl_lpm_async_clr(lpm));
                 if (ivl_lpm_async_set(lpm)) pi.aset_nex = get_or_add_nex(ivl_lpm_async_set(lpm));
+                if (ivl_lpm_sync_clr(lpm)) pi.sclr_nex = get_or_add_nex(ivl_lpm_sync_clr(lpm));
+                if (ivl_lpm_sync_set(lpm)) pi.sset_nex = get_or_add_nex(ivl_lpm_sync_set(lpm));
                 break;
             case IVL_LPM_LATCH:
                 pi.in_nex.push_back(get_or_add_nex(ivl_lpm_data(lpm, 0)));
@@ -500,7 +545,8 @@ void DesignIR::prescan_expr(ivl_expr_t ex) {
             if (name) {
                 if (std::strcmp(name, "$time") == 0 || std::strcmp(name, "$stime") == 0 ||
                     std::strcmp(name, "$realtime") == 0 || std::strcmp(name, "$random") == 0 ||
-                    std::strcmp(name, "$urandom") == 0 || std::strcmp(name, "$clog2") == 0 ||
+                    std::strcmp(name, "$urandom") == 0 || std::strcmp(name, "$urandom_range") == 0 ||
+                    std::strcmp(name, "$dist_uniform") == 0 || std::strcmp(name, "$clog2") == 0 ||
                     std::strcmp(name, "$itor") == 0 || std::strcmp(name, "$rtoi") == 0 ||
                     std::strcmp(name, "$realtobits") == 0 || std::strcmp(name, "$bitstoreal") == 0) {
                     allowed = true;
@@ -528,6 +574,60 @@ void DesignIR::prescan_expr(ivl_expr_t ex) {
     }
 }
 
+static bool fmt_string_has_v(const std::string& s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != '%') continue;
+        ++i;
+        if (i >= s.size()) break;
+        if (s[i] == '%') continue; // escaped %%
+        while (i < s.size() && (s[i] == '-' || s[i] == '+' || s[i] == ' ' || s[i] == '#' ||
+                                s[i] == '.' || s[i] == '*' || (s[i] >= '0' && s[i] <= '9'))) {
+            ++i;
+        }
+        if (i < s.size() && (s[i] == 'v' || s[i] == 'V')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void mark_expr_fmt_v(DesignIR& ir, ivl_expr_t ex) {
+    if (!ex) return;
+    switch (ivl_expr_type(ex)) {
+        case IVL_EX_SIGNAL: {
+            int32_t sid = ir.sig_id_of(ivl_expr_signal(ex));
+            if (sid >= 0) ir.sigs[sid].used_in_fmt_v = true;
+            mark_expr_fmt_v(ir, ivl_expr_oper1(ex));
+            break;
+        }
+        case IVL_EX_BINARY:
+            mark_expr_fmt_v(ir, ivl_expr_oper1(ex));
+            mark_expr_fmt_v(ir, ivl_expr_oper2(ex));
+            break;
+        case IVL_EX_UNARY:
+            mark_expr_fmt_v(ir, ivl_expr_oper1(ex));
+            break;
+        case IVL_EX_TERNARY:
+            mark_expr_fmt_v(ir, ivl_expr_oper1(ex));
+            mark_expr_fmt_v(ir, ivl_expr_oper2(ex));
+            mark_expr_fmt_v(ir, ivl_expr_oper3(ex));
+            break;
+        case IVL_EX_SELECT:
+            mark_expr_fmt_v(ir, ivl_expr_oper1(ex));
+            mark_expr_fmt_v(ir, ivl_expr_oper2(ex));
+            break;
+        case IVL_EX_CONCAT:
+        case IVL_EX_UFUNC:
+        case IVL_EX_SFUNC:
+            for (unsigned i = 0; i < ivl_expr_parms(ex); ++i) {
+                mark_expr_fmt_v(ir, ivl_expr_parm(ex, i));
+            }
+            break;
+        default:
+            break;
+    }
+}
+
 void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
     if (!st || errors > 0) return;
     ivl_statement_type_t stype = ivl_statement_type(st);
@@ -539,6 +639,11 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
             bool is_f = (stype == IVL_ST_FORCE || stype == IVL_ST_RELEASE);
             for (unsigned i = 0; i < ivl_stmt_lvals(st); ++i) {
                 ivl_lval_t lv = ivl_stmt_lval(st, i);
+                if (ivl_lval_idx(lv) != nullptr || (!is_f && ivl_lval_part_off(lv) != nullptr)) {
+                    sorry_msg(*this, ivl_stmt_file(st), ivl_stmt_lineno(st),
+                              "array-element force/release or part-select procedural assign/deassign not supported in tgt-cpp yet");
+                    return;
+                }
                 ivl_signal_t ls = ivl_lval_sig(lv);
                 int32_t sid = sig_id_of(ls);
                 if (sid >= 0) {
@@ -569,23 +674,27 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
         case IVL_ST_STASK: {
             const char* name = ivl_stmt_name(st);
             bool allowed = false;
+            bool is_fmt_task = false;
             if (name) {
                 if (std::strcmp(name, "$display") == 0 || std::strcmp(name, "$displayb") == 0 ||
                     std::strcmp(name, "$displayo") == 0 || std::strcmp(name, "$displayh") == 0 ||
                     std::strcmp(name, "$write") == 0 || std::strcmp(name, "$writeb") == 0 ||
                     std::strcmp(name, "$writeo") == 0 || std::strcmp(name, "$writeh") == 0 ||
                     std::strcmp(name, "$strobe") == 0 || std::strcmp(name, "$strobeb") == 0 ||
-                    std::strcmp(name, "$strobeo") == 0 || std::strcmp(name, "$strobeh") == 0 ||
-                    std::strcmp(name, "$finish") == 0 || std::strcmp(name, "$stop") == 0 ||
-                    std::strcmp(name, "$dumpoff") == 0 || std::strcmp(name, "$dumpon") == 0 ||
-                    std::strcmp(name, "$dumpall") == 0 || std::strcmp(name, "$dumpflush") == 0 ||
-                    std::strcmp(name, "$fflush") == 0) {
+                    std::strcmp(name, "$strobeo") == 0 || std::strcmp(name, "$strobeh") == 0) {
+                    allowed = true;
+                    is_fmt_task = true;
+                } else if (std::strcmp(name, "$finish") == 0 || std::strcmp(name, "$stop") == 0 ||
+                           std::strcmp(name, "$dumpoff") == 0 || std::strcmp(name, "$dumpon") == 0 ||
+                           std::strcmp(name, "$dumpall") == 0 || std::strcmp(name, "$dumpflush") == 0 ||
+                           std::strcmp(name, "$fflush") == 0 || std::strcmp(name, "$timeformat") == 0) {
                     allowed = true;
                 } else if (std::strcmp(name, "$monitor") == 0 || std::strcmp(name, "$monitorb") == 0 ||
                            std::strcmp(name, "$monitoro") == 0 || std::strcmp(name, "$monitorh") == 0 ||
                            std::strcmp(name, "$monitoron") == 0 || std::strcmp(name, "$monitoroff") == 0) {
                     has_monitor = true;
                     allowed = true;
+                    is_fmt_task = (std::strcmp(name, "$monitoron") != 0 && std::strcmp(name, "$monitoroff") != 0);
                 } else if (std::strcmp(name, "$dumpfile") == 0) {
                     if (ivl_stmt_parm_count(st) == 1 && ivl_stmt_parm(st, 0) &&
                         ivl_expr_type(ivl_stmt_parm(st, 0)) == IVL_EX_STRING) {
@@ -614,7 +723,22 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
                 sorry_msg(*this, ivl_stmt_file(st), ivl_stmt_lineno(st), "system task not supported in tgt-cpp yet");
                 return;
             }
-            for (unsigned i = 0; i < ivl_stmt_parm_count(st); ++i) prescan_expr(ivl_stmt_parm(st, i));
+            bool has_v = false;
+            unsigned nparms = ivl_stmt_parm_count(st);
+            for (unsigned i = 0; i < nparms; ++i) {
+                ivl_expr_t pi = ivl_stmt_parm(st, i);
+                prescan_expr(pi);
+                if (is_fmt_task && !has_v && pi && ivl_expr_type(pi) == IVL_EX_STRING) {
+                    if (fmt_string_has_v(unescape_ivl_string(ivl_expr_string(pi)))) {
+                        has_v = true;
+                    }
+                }
+            }
+            if (has_v) {
+                for (unsigned i = 0; i < nparms; ++i) {
+                    mark_expr_fmt_v(*this, ivl_stmt_parm(st, i));
+                }
+            }
             break;
         }
         case IVL_ST_ASSIGN:
@@ -711,9 +835,12 @@ void DesignIR::rebuild_nexus_metadata() {
         nx.sig_ids.clear();
         nx.drivers.clear();
         nx.width = 1;
-        nx.vtype = IVL_VT_LOGIC;
+        nx.vtype = IVL_VT_NO_TYPE;
         nx.stype = IVL_SIT_TRI;
         nx.is_strength_aware = false;
+        nx.has_vec8 = false;
+        nx.store_vec8 = false;
+        nx.used_in_fmt_v = false;
         nx.has_reg_driver = false;
         nx.is_const = false;
         nx.const_id = -1;
@@ -734,6 +861,7 @@ void DesignIR::rebuild_nexus_metadata() {
             if (s.is_forced) nx.is_forced = true;
             if (s.is_cassigned) nx.is_cassigned = true;
             if (s.read_in_proc || dumpable) nx.read_in_proc = true;
+            if (s.used_in_fmt_v) nx.used_in_fmt_v = true;
         }
         for (auto& wn : s.word_nex_ids) {
             if (wn >= 0) {
@@ -741,6 +869,7 @@ void DesignIR::rebuild_nexus_metadata() {
                 NexInfo& nx = nexuses[wn];
                 nx.sig_ids.push_back(s.id);
                 if (s.read_in_proc) nx.read_in_proc = true;
+                if (s.used_in_fmt_v) nx.used_in_fmt_v = true;
             }
         }
     }
@@ -757,6 +886,8 @@ void DesignIR::rebuild_nexus_metadata() {
         lp.en_nex = find_canon_nex(lp.en_nex);
         lp.aclr_nex = find_canon_nex(lp.aclr_nex);
         lp.aset_nex = find_canon_nex(lp.aset_nex);
+        lp.sclr_nex = find_canon_nex(lp.sclr_nex);
+        lp.sset_nex = find_canon_nex(lp.sset_nex);
         if (!lp.elided && ivl_lpm_type(lp.lpm) == IVL_LPM_ARRAY && lp.array_sig_id >= 0) {
             for (int32_t wn : sigs[lp.array_sig_id].word_nex_ids) {
                 if (wn >= 0) nexuses[wn].read_in_proc = true;
@@ -783,7 +914,7 @@ void DesignIR::rebuild_nexus_metadata() {
             ivl_variable_type_t vt = ivl_signal_data_type(s.sig);
             if (vt == IVL_VT_REAL) nx.vtype = IVL_VT_REAL;
             else if (nx.vtype != IVL_VT_REAL && vt == IVL_VT_LOGIC) nx.vtype = IVL_VT_LOGIC;
-            else if (nx.vtype != IVL_VT_REAL && nx.vtype != IVL_VT_LOGIC) nx.vtype = vt;
+            else if (nx.vtype == IVL_VT_NO_TYPE) nx.vtype = vt;
 
             ivl_signal_type_t st = ivl_signal_type(s.sig);
             if (st == IVL_SIT_REG) nx.has_reg_driver = true;
@@ -856,7 +987,7 @@ void DesignIR::rebuild_nexus_metadata() {
         }
     }
 
-    // Identify pure compile-time constant nexuses, disjoint PART_PV nexuses, and strength-aware nexuses
+    // Identify pure compile-time constant nexuses and seed has_vec8
     for (auto& nx : nexuses) {
         if (nx.canon_id != nx.id) continue;
         if (nx.drivers.size() == 1 && nx.drivers[0].kind == DriverKind::CONST &&
@@ -867,12 +998,146 @@ void DesignIR::rebuild_nexus_metadata() {
                 nx.const_id = ci.id;
             }
         }
-        // Check if all drivers are pairwise-disjoint zero-delay strong constant PART_PV LPMs
-        if (!nx.is_forced && !nx.is_cassigned && nx.vtype != IVL_VT_REAL &&
-            nx.stype == IVL_SIT_TRI && !nx.drivers.empty() && nx.width > 0) {
+        if (nx.stype == IVL_SIT_TRI0 || nx.stype == IVL_SIT_TRI1 ||
+            (nx.drivers.size() > 1 && nx.stype != IVL_SIT_TRIAND && nx.stype != IVL_SIT_TRIOR)) {
+            nx.has_vec8 = true;
+        }
+        for (const auto& dr : nx.drivers) {
+            if (dr.str0 != IVL_DR_STRONG || dr.str1 != IVL_DR_STRONG ||
+                dr.kind == DriverKind::PULLUP || dr.kind == DriverKind::PULLDOWN) {
+                nx.has_vec8 = true;
+                break;
+            }
+            if (dr.kind == DriverKind::LOGIC) {
+                ivl_logic_t lt = ivl_logic_type(logics[dr.obj_id].log);
+                if (lt == IVL_LO_BUFIF0 || lt == IVL_LO_BUFIF1 ||
+                    lt == IVL_LO_NOTIF0 || lt == IVL_LO_NOTIF1) {
+                    nx.has_vec8 = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Forward fixpoint for nx.has_vec8 through strength-preserving primitives/LPMs
+    bool v8_changed = true;
+    while (v8_changed) {
+        v8_changed = false;
+        for (const auto& l : logics) {
+            if (l.elided || l.out_nex < 0 || l.in_nex.empty()) continue;
+            ivl_logic_t lt = ivl_logic_type(l.log);
+            if (lt == IVL_LO_BUFT || lt == IVL_LO_BUFZ) {
+                int32_t inx = l.in_nex[0];
+                if (inx >= 0 && nexuses[inx].has_vec8 && !nexuses[l.out_nex].has_vec8) {
+                    nexuses[l.out_nex].has_vec8 = true;
+                    v8_changed = true;
+                }
+            }
+        }
+        for (const auto& lp : lpms) {
+            if (lp.elided || lp.out_nex < 0) continue;
+            ivl_lpm_type_t lt = ivl_lpm_type(lp.lpm);
+            if (lt == IVL_LPM_PART_PV || lt == IVL_LPM_PART_VP) {
+                if (!lp.in_nex.empty() && lp.in_nex[0] >= 0 &&
+                    nexuses[lp.in_nex[0]].has_vec8 && !nexuses[lp.out_nex].has_vec8) {
+                    nexuses[lp.out_nex].has_vec8 = true;
+                    v8_changed = true;
+                }
+            } else if (lt == IVL_LPM_CONCATZ) {
+                for (int32_t inx : lp.in_nex) {
+                    if (inx >= 0 && nexuses[inx].has_vec8 && !nexuses[lp.out_nex].has_vec8) {
+                        nexuses[lp.out_nex].has_vec8 = true;
+                        v8_changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Backward fixpoint for nx.store_vec8
+    for (auto& nx : nexuses) {
+        if (nx.canon_id != nx.id) continue;
+        if (nx.has_vec8 && !nx.is_const && !nx.is_dead && nx.used_in_fmt_v) {
+            nx.store_vec8 = true;
+        }
+    }
+    auto out_demands_vec8 = [&](int32_t out_nex) -> bool {
+        if (out_nex < 0) return false;
+        const NexInfo& onx = nexuses[out_nex];
+        return onx.store_vec8 ||
+               (onx.drivers.size() > 1 && onx.stype != IVL_SIT_TRIAND && onx.stype != IVL_SIT_TRIOR);
+    };
+    bool s8_changed = true;
+    while (s8_changed) {
+        s8_changed = false;
+        for (const auto& l : logics) {
+            if (l.elided || l.out_nex < 0 || l.in_nex.empty()) continue;
+            ivl_logic_t lt = ivl_logic_type(l.log);
+            if ((lt == IVL_LO_BUFT || lt == IVL_LO_BUFZ) && out_demands_vec8(l.out_nex)) {
+                int32_t id = l.in_nex[0];
+                if (id >= 0) {
+                    NexInfo& inx = nexuses[id];
+                    if (inx.has_vec8 && !inx.is_const && !inx.is_dead && !inx.store_vec8) {
+                        inx.store_vec8 = true;
+                        s8_changed = true;
+                    }
+                }
+            }
+        }
+        for (const auto& lp : lpms) {
+            if (lp.elided || lp.out_nex < 0 || !out_demands_vec8(lp.out_nex)) continue;
+            ivl_lpm_type_t lt = ivl_lpm_type(lp.lpm);
+            if (lt == IVL_LPM_PART_PV || lt == IVL_LPM_PART_VP) {
+                if (!lp.in_nex.empty() && lp.in_nex[0] >= 0) {
+                    NexInfo& inx = nexuses[lp.in_nex[0]];
+                    if (inx.has_vec8 && !inx.is_const && !inx.is_dead && !inx.store_vec8) {
+                        inx.store_vec8 = true;
+                        s8_changed = true;
+                    }
+                }
+            } else if (lt == IVL_LPM_CONCATZ) {
+                for (int32_t id : lp.in_nex) {
+                    if (id >= 0) {
+                        NexInfo& inx = nexuses[id];
+                        if (inx.has_vec8 && !inx.is_const && !inx.is_dead && !inx.store_vec8) {
+                            inx.store_vec8 = true;
+                            s8_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Identify disjoint PART_PV nexuses (including mixed REG + disjoint PART_PV),
+    // finalize is_strength_aware, and default remaining IVL_VT_NO_TYPE to IVL_VT_LOGIC
+    for (auto& nx : nexuses) {
+        if (nx.vtype == IVL_VT_NO_TYPE) nx.vtype = IVL_VT_LOGIC;
+        if (nx.canon_id != nx.id) continue;
+        // If sole driver is a 2-state REG aliased with a 4-state wire (e.g. wire x = a[0]), keep IVL_VT_BOOL
+        if (nx.vtype != IVL_VT_REAL && nx.has_reg_driver &&
+            (nx.drivers.empty() || (nx.drivers.size() == 1 && nx.drivers[0].kind == DriverKind::REG))) {
+            bool has_bool_reg = false, has_logic_reg = false;
+            for (int32_t sid : nx.sig_ids) {
+                const SignalInfo& s = sigs[sid];
+                if (ivl_signal_type(s.sig) == IVL_SIT_REG) {
+                    ivl_variable_type_t vt = ivl_signal_data_type(s.sig);
+                    if (vt == IVL_VT_BOOL) has_bool_reg = true;
+                    else if (vt == IVL_VT_LOGIC) has_logic_reg = true;
+                }
+            }
+            if (has_bool_reg && !has_logic_reg) nx.vtype = IVL_VT_BOOL;
+        }
+        // Check if all non-REG drivers are pairwise-disjoint zero-delay strong constant PART_PV LPMs
+        if (!nx.store_vec8 && !nx.is_forced && !nx.is_cassigned && nx.vtype != IVL_VT_REAL &&
+            (nx.stype == IVL_SIT_TRI || nx.stype == IVL_SIT_REG || nx.stype == IVL_SIT_UWIRE) &&
+            !nx.drivers.empty() && nx.width > 0) {
             bool all_disjoint = true;
+            bool has_part_pv = false;
             std::vector<bool> used(nx.width, false);
             for (const auto& dr : nx.drivers) {
+                if (dr.kind == DriverKind::REG) continue;
                 if (dr.kind != DriverKind::LPM || !dr.is_partial) { all_disjoint = false; break; }
                 const LpmInfo& lp = lpms[dr.obj_id];
                 if (lp.elided || lp.delay.has_delay ||
@@ -882,13 +1147,18 @@ void DesignIR::rebuild_nexus_metadata() {
                     all_disjoint = false;
                     break;
                 }
+                if (lp.in_nex[0] >= 0 && nexuses[lp.in_nex[0]].has_vec8) {
+                    all_disjoint = false;
+                    break;
+                }
+                has_part_pv = true;
                 for (unsigned b = dr.part_base; b < dr.part_base + dr.part_width; ++b) {
                     if (used[b]) { all_disjoint = false; break; }
                     used[b] = true;
                 }
                 if (!all_disjoint) break;
             }
-            if (all_disjoint) {
+            if (all_disjoint && has_part_pv) {
                 nx.is_disjoint_part_pv = true;
                 nx.is_strength_aware = false;
             }
@@ -1013,10 +1283,11 @@ void DesignIR::resolve_nexuses() {
             const NexInfo& vnx = nexuses[vn];
 
             // (i) Exact-slice PART_VP forwarding through disjoint PART_PV
-            if (vnx.is_disjoint_part_pv) {
+            if (vnx.is_disjoint_part_pv && !vnx.has_reg_driver) {
                 bool elided_now = false;
                 for (const auto& dr : vnx.drivers) {
-                    if (dr.part_base == base && dr.part_width == pw) {
+                    if (dr.kind == DriverKind::LPM && dr.is_partial &&
+                        dr.part_base == base && dr.part_width == pw) {
                         int32_t src = find_canon_nex(lpms[dr.obj_id].in_nex[0]);
                         if (src >= 0 && src != on &&
                             !nexuses[src].is_forced && !nexuses[src].is_cassigned &&
@@ -1124,6 +1395,8 @@ void DesignIR::resolve_nexuses() {
             if (lp.en_nex >= 0) reader_cnt[lp.en_nex]++;
             if (lp.aclr_nex >= 0) reader_cnt[lp.aclr_nex]++;
             if (lp.aset_nex >= 0) reader_cnt[lp.aset_nex]++;
+            if (lp.sclr_nex >= 0) reader_cnt[lp.sclr_nex]++;
+            if (lp.sset_nex >= 0) reader_cnt[lp.sset_nex]++;
             if (ivl_lpm_type(lp.lpm) == IVL_LPM_ARRAY && lp.array_sig_id >= 0) {
                 for (int32_t wn : sigs[lp.array_sig_id].word_nex_ids) {
                     if (wn >= 0) reader_cnt[wn]++;
@@ -1167,9 +1440,10 @@ void DesignIR::resolve_nexuses() {
     }
 
     // Reject mixed procedural (REG) + continuous drivers on the same canonical nexus
+    // (unless all continuous drivers are pairwise-disjoint zero-delay strong PART_PV)
     for (const auto& nx : nexuses) {
         if (nx.canon_id != nx.id || nx.is_dead) continue;
-        if (nx.has_reg_driver && nx.drivers.size() > 1) {
+        if (nx.has_reg_driver && nx.drivers.size() > 1 && !nx.is_disjoint_part_pv) {
             sorry_msg(*this, nullptr, 0, "mixed procedural and continuous drivers on the same variable are not supported in tgt-cpp yet");
             return;
         }
@@ -1186,7 +1460,7 @@ void DesignIR::classify_processes() {
             if (!stmt_can_suspend(body, *this)) {
                 pr.is_tier0 = true;
                 pr.tier0_body = body;
-                pr.tier0_t0_trigger = (ivl_stmt_needs_t0_trigger(st) != 0) || pr.push_flag;
+                pr.tier0_t0_trigger = (ivl_stmt_needs_t0_trigger(st) != 0);
                 unsigned nev = ivl_stmt_nevent(st);
                 for (unsigned i = 0; i < nev; ++i) {
                     int32_t eid = event_id_of(ivl_stmt_events(st, i));
@@ -1200,6 +1474,7 @@ void DesignIR::classify_processes() {
         if (!pr.is_tier0) {
             // Mark any events waited on by Tier 1 processes
             std::vector<ivl_statement_t> stack;
+            std::unordered_set<ivl_scope_t> visited_tasks;
             if (st) stack.push_back(st);
             while (!stack.empty()) {
                 ivl_statement_t cur = stack.back();
@@ -1235,9 +1510,13 @@ void DesignIR::classify_processes() {
                     case IVL_ST_FOREVER: case IVL_ST_DELAY: case IVL_ST_DELAYX:
                         stack.push_back(ivl_stmt_sub_stmt(cur));
                         break;
-                    case IVL_ST_UTASK:
-                        if (ivl_stmt_call(cur)) stack.push_back(ivl_scope_def(ivl_stmt_call(cur)));
+                    case IVL_ST_UTASK: {
+                        ivl_scope_t tsc = ivl_stmt_call(cur);
+                        if (tsc && visited_tasks.insert(tsc).second) {
+                            stack.push_back(ivl_scope_def(tsc));
+                        }
                         break;
+                    }
                     default:
                         break;
                 }
@@ -1261,7 +1540,8 @@ static int collect_proc_cb(ivl_process_t net, void* cd) {
     for (unsigned i = 0; i < ivl_process_attr_cnt(net); ++i) {
         ivl_attribute_t att = ivl_process_attr_val(net, i);
         if (std::strcmp(att->key, "_ivl_schedule_init") == 0) pi.init_flag = true;
-        else if (std::strcmp(att->key, "_ivl_schedule_push") == 0) pi.push_flag = true;
+        else if (std::strcmp(att->key, "_ivl_schedule_push") == 0 ||
+                 std::strcmp(att->key, "ivl_combinational") == 0) pi.push_flag = true;
     }
     ir->procs.push_back(std::move(pi));
     return 0;
@@ -1294,7 +1574,7 @@ bool DesignIR::build(ivl_design_t des) {
         ci.id = cid;
         ci.con = con;
         ci.out_nex = get_or_add_nex(ivl_const_nex(con));
-        ci.delay = extract_delay(ivl_const_delay(con, 0), ivl_const_delay(con, 1), ivl_const_delay(con, 2));
+        ci.delay = extract_delay(ivl_const_delay(con, 0), ivl_const_delay(con, 1), ivl_const_delay(con, 2), time_precision);
         // Find drive strengths from nexus ptr
         ivl_nexus_t nex = ivl_const_nex(con);
         if (nex) {
@@ -1314,6 +1594,44 @@ bool DesignIR::build(ivl_design_t des) {
     // 3. Collect processes
     ivl_design_process(des, collect_proc_cb, this);
     if (errors > 0) return false;
+
+    // 3b. Reject suspending automatic tasks and events in/probing automatic scopes
+    for (int32_t tsid : task_scopes) {
+        ivl_scope_t sc = scopes[tsid].scope;
+        if (scopes[tsid].is_auto && stmt_can_suspend(ivl_scope_def(sc), *this)) {
+            sorry_msg(*this, ivl_scope_file(sc), ivl_scope_lineno(sc),
+                      "suspending automatic tasks are not supported in tgt-cpp yet");
+            return false;
+        }
+    }
+    auto event_probes_auto = [&](const EventInfo& ev) -> bool {
+        auto check_list = [&](const std::vector<int32_t>& nlist) -> bool {
+            for (int32_t nid : nlist) {
+                if (nid < 0) continue;
+                ivl_nexus_t raw = nexuses[nid].raw_nex;
+                if (!raw) continue;
+                for (unsigned p = 0; p < ivl_nexus_ptrs(raw); ++p) {
+                    ivl_signal_t ps = ivl_nexus_ptr_sig(ivl_nexus_ptr(raw, p));
+                    if (ps) {
+                        int32_t psid = sig_id_of(ps);
+                        if (psid >= 0 && sigs[psid].is_auto) return true;
+                    }
+                }
+            }
+            return false;
+        };
+        return check_list(ev.any_nex) || check_list(ev.pos_nex) ||
+               check_list(ev.neg_nex) || check_list(ev.edg_nex);
+    };
+    for (const auto& ev : events) {
+        ivl_scope_t esc = ivl_event_scope(ev.ev);
+        int32_t esid = scope_id_of(esc);
+        if ((esid >= 0 && scopes[esid].is_auto && !ev.is_named) || event_probes_auto(ev)) {
+            sorry_msg(*this, ivl_event_file(ev.ev), ivl_event_lineno(ev.ev),
+                      "events in automatic scopes are not supported in tgt-cpp yet");
+            return false;
+        }
+    }
 
     // 4. Pre-scan all processes, functions, and tasks for force/cassign/dumpvars/unsupported
     for (const auto& pr : procs) {
@@ -1337,8 +1655,9 @@ bool DesignIR::build(ivl_design_t des) {
         prescan_expr(lp.delay.rise_expr);
         prescan_expr(lp.delay.fall_expr);
         prescan_expr(lp.delay.decay_expr);
-        if (ivl_lpm_type(lp.lpm) == IVL_LPM_FF && lp.aset_nex >= 0) {
-            prescan_expr(ivl_lpm_aset_value(lp.lpm));
+        if (ivl_lpm_type(lp.lpm) == IVL_LPM_FF) {
+            if (lp.aset_nex >= 0) prescan_expr(ivl_lpm_aset_value(lp.lpm));
+            if (lp.sset_nex >= 0) prescan_expr(ivl_lpm_sset_value(lp.lpm));
         }
     }
     for (const auto& c : consts) {

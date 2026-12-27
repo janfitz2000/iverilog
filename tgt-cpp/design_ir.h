@@ -15,6 +15,8 @@ namespace tgt_cpp {
 struct DelaySpec {
     bool has_delay = false;
     bool is_const = true;
+    bool has_explicit_decay = false;
+    int scope_units = 0;
     uint64_t rise = 0;
     uint64_t fall = 0;
     uint64_t decay = 0;
@@ -48,6 +50,7 @@ struct ScopeInfo {
     ivl_scope_t scope = nullptr;
     int32_t parent_id = -1;
     bool is_auto = false;
+    int32_t auto_root_id = -1;
     std::vector<int32_t> auto_sigs; // non-array signals owned by this automatic scope
     std::vector<int32_t> auto_arrays;
 };
@@ -70,6 +73,7 @@ struct SignalInfo {
     bool is_forced = false;
     bool is_cassigned = false;
     bool read_in_proc = false;
+    bool used_in_fmt_v = false;
     int32_t dump_var_id = -1; // index in WaveDumper::vars if dumpable
 };
 
@@ -81,6 +85,9 @@ struct NexInfo {
     ivl_variable_type_t vtype = IVL_VT_LOGIC;
     ivl_signal_type_t stype = IVL_SIT_TRI; // TRI, TRI0, TRI1, TRIAND, TRIOR, REG
     bool is_strength_aware = false;
+    bool has_vec8 = false;
+    bool store_vec8 = false;
+    bool used_in_fmt_v = false;
     bool is_forced = false;
     bool is_cassigned = false;
     bool has_reg_driver = false;
@@ -120,6 +127,8 @@ struct LpmInfo {
     int32_t en_nex = -1;
     int32_t aclr_nex = -1;
     int32_t aset_nex = -1;
+    int32_t sclr_nex = -1;
+    int32_t sset_nex = -1;
     int32_t array_sig_id = -1;
     DelaySpec delay;
     uint8_t str0 = 6;
@@ -222,9 +231,10 @@ private:
 
 // Utility helpers shared across emitters
 bool extract_const_u64(ivl_expr_t e, uint64_t& out);
-DelaySpec extract_delay(ivl_expr_t r, ivl_expr_t f, ivl_expr_t d);
+DelaySpec extract_delay(ivl_expr_t r, ivl_expr_t f, ivl_expr_t d, int scope_units = 0);
 bool stmt_can_suspend(ivl_statement_t st, const DesignIR& ir);
 std::string escape_c_string(const char* s);
+std::string escape_c_string_len(const std::string& s);
 std::string unescape_ivl_string(const char* s);
 
 } // namespace tgt_cpp

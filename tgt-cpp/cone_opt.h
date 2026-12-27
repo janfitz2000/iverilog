@@ -39,6 +39,7 @@ struct DelayedNode {
     int32_t out_nex = -1;
     int32_t drv_slot = -1; // >=0 if writing into multi-driver slot of out_nex
     DelaySpec delay;
+    bool is_real = false;
     bool is_scalar_1bit = false;
     bool is_strength = false;
     std::vector<int32_t> in_nex;
@@ -46,15 +47,15 @@ struct DelayedNode {
 
 struct Fg1GateIR {
     uint8_t op = 0;        // ivl_rt::Gate1Op
-    uint8_t n_in = 0;      // 1..4
     uint8_t str0 = 6;
     uint8_t str1 = 6;
     uint8_t is_strength = 0;
     uint8_t is_uniform = 1;
+    uint16_t n_in = 0;
     uint16_t drv_slot = 0;
     int32_t resolv_idx = -1;
     uint32_t out_wire = 0;
-    uint32_t in[4] = {0, 0, 0, 0}; // fg1_wire or FG1_CONST_0/1/Z/X
+    uint32_t in_off = 0;   // offset into ConeOpt::fg1_gate_in
     uint64_t d_rise = 0;
     uint64_t d_fall = 0;
     uint64_t d_decay = 0;
@@ -87,6 +88,7 @@ struct ConeOpt {
 
     // FastGate1Engine compact tables
     std::vector<Fg1GateIR> fg1_gates;
+    std::vector<uint32_t> fg1_gate_in;      // flat input wire/const table indexed by Fg1GateIR::in_off
     std::vector<Fg1ResolvIR> fg1_resolv;
     std::vector<uint32_t> fg1_wire_nex;     // fg1_wire -> canonical nex_id
     std::vector<uint8_t> fg1_init_b1;       // length fg1_wire_nex.size()
