@@ -443,6 +443,12 @@ static std::string emit_lpm_expr(const DesignIR& ir, const ConeOpt& opt, const L
             }
             return oss.str();
         }
+        case IVL_LPM_SFUNC: {
+            // Only $clog2 gets past validation.
+            std::string r = "ivl_rt::vec4_clog2(" + in(0) + ")";
+            if (out_w == 32) return r;
+            return "ivl_rt::pad_s<" + std::to_string(out_w) + ">(" + r + ")";
+        }
         default:
             return vec4_type(out_w) + "::all_x()";
     }

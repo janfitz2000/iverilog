@@ -375,7 +375,8 @@ void DesignIR::collect_scope(ivl_scope_t sc, int32_t parent_id) {
     for (unsigned i = 0; i < nlpms; ++i) {
         ivl_lpm_t lpm = ivl_scope_lpm(sc, i);
         ivl_lpm_type_t ltype = ivl_lpm_type(lpm);
-        if (ltype == IVL_LPM_SFUNC) {
+        if (ltype == IVL_LPM_SFUNC &&
+            !(std::strcmp(ivl_lpm_string(lpm), "$clog2") == 0 && ivl_lpm_size(lpm) == 1)) {
             sorry_msg(*this, ivl_lpm_file(lpm), ivl_lpm_lineno(lpm), "system function LPMs are not supported in tgt-cpp yet");
             return;
         }
@@ -555,6 +556,11 @@ void DesignIR::prescan_expr(ivl_expr_t ex) {
                            ivl_expr_type(ivl_expr_parm(ex, 0)) == IVL_EX_STRING) {
                     allowed = true;
                 }
+            }
+            if (name && std::strcmp(name, "$clog2") == 0 && ivl_expr_parms(ex) == 1 &&
+                ivl_expr_value(ivl_expr_parm(ex, 0)) == IVL_VT_REAL) {
+                sorry_msg(*this, ivl_expr_file(ex), ivl_expr_lineno(ex), "$clog2 of a real value is not supported in tgt-cpp yet");
+                return;
             }
             if (!allowed) {
                 sorry_msg(*this, ivl_expr_file(ex), ivl_expr_lineno(ex), "system function not supported in tgt-cpp yet");
@@ -987,6 +993,12 @@ void DesignIR::rebuild_nexus_metadata() {
         if (s.nex_id >= 0 && s.is_reg) {
             NexInfo& nx = nexuses[s.nex_id];
             nx.drivers.push_back({DriverKind::REG, s.id, 6, 6, false, 0, 0});
+        }
+    }
+
+    for (const auto& lp : lpms) {
+        if (ivl_lpm_type(lp.lpm) == IVL_LPM_SFUNC && nexuses[lp.in_nex[0]].vtype == IVL_VT_REAL) {
+            sorry_msg(*this, ivl_lpm_file(lp.lpm), ivl_lpm_lineno(lp.lpm), "$clog2 of a real value is not supported in tgt-cpp yet");
         }
     }
 
