@@ -405,7 +405,20 @@ class vvp_vector4_t {
 
       static inline vvp_vector4_t from_uint64(unsigned wid, uint64_t val)
       {
-	    assert(wid <= BITS_PER_WORD);
+	    if (wid > BITS_PER_WORD) {
+		    // unsigned long is only 32 bits on some systems.
+		  vvp_vector4_t res (wid, BIT4_0);
+		  unsigned words = words_for_bits_(wid);
+		  for (unsigned idx = 0 ; idx < words && val != 0 ; idx += 1) {
+			unsigned bits = wid - idx*BITS_PER_WORD;
+			unsigned long mask = (bits < BITS_PER_WORD) ? ((1UL << bits) - 1UL) : ~0UL;
+			res.abits_ptr_[idx] = static_cast<unsigned long>(val) & mask;
+			  // Two shifts: BITS_PER_WORD can be the size of val.
+			val >>= BITS_PER_WORD/2;
+			val >>= BITS_PER_WORD - BITS_PER_WORD/2;
+		  }
+		  return res;
+	    }
 	    vvp_vector4_t res;
 	    res.size_ = wid;
 	    unsigned long mask = (wid < BITS_PER_WORD) ? ((1UL << wid) - 1UL) : ~0UL;
