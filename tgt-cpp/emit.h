@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace tgt_cpp {
 
@@ -23,6 +24,18 @@ std::string vec4_lit_from_bits(const char* bits, unsigned width);
 std::string format_real_lit(double d);
 std::string nex_read_expr(const DesignIR& ir, int32_t nex_id);
 std::string sig_read_expr(const DesignIR& ir, int32_t sig_id, int32_t cur_func_scope = -1);
+
+// Operand evaluation order (emit_expr.cc). C++ leaves the order of function
+// arguments unspecified, so operands that can disturb each other are bound to
+// temporaries in vvp's order. Pure expressions are emitted unchanged.
+bool expr_has_side_effect(ivl_expr_t ex);
+bool needs_ordering(const std::vector<ivl_expr_t>& ops);
+
+struct Sequence {
+    std::string pre;
+    std::string bind(const std::string& e);   // returns the temporary's name
+    std::string wrap(const std::string& body) const;
+};
 
 // Expression codegen (emit_expr.cc)
 // Emits a C++ expression evaluating `ex` as Vec4<W> (or double if IVL_VT_REAL).
