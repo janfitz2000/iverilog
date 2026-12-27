@@ -634,6 +634,36 @@ static void mark_expr_fmt_v(DesignIR& ir, ivl_expr_t ex) {
     }
 }
 
+// $strobe and $monitor read their arguments at the end of the time step, when
+// an automatic frame may be gone (IEEE 1364 17.1).
+static bool expr_reads_auto(const DesignIR& ir, ivl_expr_t ex) {
+    if (!ex) return false;
+    switch (ivl_expr_type(ex)) {
+        case IVL_EX_SIGNAL: {
+            int32_t sid = ir.sig_id_of(ivl_expr_signal(ex));
+            if (sid >= 0 && ir.sigs[sid].is_auto) return true;
+            return expr_reads_auto(ir, ivl_expr_oper1(ex));
+        }
+        case IVL_EX_BINARY:
+        case IVL_EX_SELECT:
+            return expr_reads_auto(ir, ivl_expr_oper1(ex)) || expr_reads_auto(ir, ivl_expr_oper2(ex));
+        case IVL_EX_UNARY:
+            return expr_reads_auto(ir, ivl_expr_oper1(ex));
+        case IVL_EX_TERNARY:
+            return expr_reads_auto(ir, ivl_expr_oper1(ex)) || expr_reads_auto(ir, ivl_expr_oper2(ex)) ||
+                   expr_reads_auto(ir, ivl_expr_oper3(ex));
+        case IVL_EX_CONCAT:
+        case IVL_EX_UFUNC:
+        case IVL_EX_SFUNC:
+            for (unsigned i = 0; i < ivl_expr_parms(ex); ++i) {
+                if (expr_reads_auto(ir, ivl_expr_parm(ex, i))) return true;
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
 void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
     if (!st || errors > 0) return;
     ivl_statement_type_t stype = ivl_statement_type(st);
@@ -737,6 +767,15 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
                 if (is_fmt_task && !has_v && pi && ivl_expr_type(pi) == IVL_EX_STRING) {
                     if (fmt_string_has_v(unescape_ivl_string(ivl_expr_string(pi)))) {
                         has_v = true;
+                    }
+                }
+            }
+            if (is_fmt_task && (std::strncmp(name, "$monitor", 8) == 0 || std::strncmp(name, "$strobe", 7) == 0)) {
+                for (unsigned i = 0; i < nparms; ++i) {
+                    if (expr_reads_auto(*this, ivl_stmt_parm(st, i))) {
+                        sorry_msg(*this, ivl_stmt_file(st), ivl_stmt_lineno(st),
+                                  "automatic variables in $strobe/$monitor arguments are not supported in tgt-cpp");
+                        return;
                     }
                 }
             }
