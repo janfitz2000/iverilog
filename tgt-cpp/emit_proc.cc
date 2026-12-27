@@ -2555,6 +2555,16 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
         }
     }
 
+    // As in vvp, nets driven by initialized variables settle before any other
+    // process can wait on them, so declaration initializers make no events.
+    bool has_init = false;
+    for (const auto& pr : ir.procs) {
+        if (pr.ptype != IVL_PR_FINAL && pr.init_flag && !pr.is_tier0) has_init = true;
+    }
+    if (has_init && (!opt.comb_nodes.empty() || !opt.delayed_nodes.empty())) {
+        out.line("sched.push_start(comb_sweep_cb, 0);");
+    }
+
     // Stage A: $push processes (always @*, always_comb, always_latch) arm/run before constant propagation
     for (const auto& pr : ir.procs) {
         if (pr.ptype == IVL_PR_FINAL) continue;

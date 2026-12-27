@@ -512,8 +512,10 @@ static std::string emit_delay_expr_u64(const DesignIR& ir, ivl_expr_t e, uint64_
                std::to_string(scale) + ".0; if (!std::isfinite(_dr)) return 0ULL; "
                "double _r = std::round(_dr); return (_r >= 0.0) ? uint64_t(_r) : uint64_t(int64_t(_r)); })()";
     }
+    // A negative signed delay is sign-extended to 64 bits (IEEE 1364 9.7.1).
+    const char* val = ivl_expr_signed(e) ? "uint64_t(_de.to_i64_signed())" : "_de.to_u64()";
     return "([&]() -> uint64_t { auto _de = " + emit_expr_vec4(ir, e, -1) +
-           "; return _de.has_xz() ? 0ULL : (_de.to_u64() * " + std::to_string(scale) + "ULL); })()";
+           "; return _de.has_xz() ? 0ULL : (" + val + " * " + std::to_string(scale) + "ULL); })()";
 }
 
 // Binary digits (MSB first) of a constant parameter as a Vec4 literal
@@ -753,6 +755,18 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
     }
 
     // 3. Canonical nexus storage & multi-driver slots & force/cassign fields
+    // As in vvp, a delayed driver drives x until its first value matures.
+    auto is_delayed = [&](const DriverRef& dr) {
+        switch (dr.kind) {
+            case DriverKind::LOGIC: return ir.logics[dr.obj_id].delay.has_delay;
+            case DriverKind::LPM:   return ir.lpms[dr.obj_id].delay.has_delay;
+            case DriverKind::CONST: return ir.consts[dr.obj_id].delay.has_delay;
+            default:                return false;
+        }
+    };
+    auto delayed_x8 = [](unsigned w) {
+        return "ivl_rt::Vec8<" + std::to_string(w) + ">::from_vec4(" + vec4_type(w) + "::all_x(), 6, 6)";
+    };
     size_t live_nex_count = 0;
     for (const auto& nx : ir.nexuses) {
         if (nx.canon_id != nx.id || nx.is_const || nx.is_dead || nx.is_inlined || nx.fg1_internal) continue;
@@ -774,9 +788,13 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                         (nx.drivers[0].kind == DriverKind::CONST && ir.consts[nx.drivers[0].obj_id].delay.has_delay))) {
                 init_fn = "all_x";
             }
+            const DriverRef* dly = (nx.drivers.size() == 1 && is_delayed(nx.drivers[0])) ? &nx.drivers[0] : nullptr;
+            if (dly && nx.vtype != IVL_VT_BOOL) init_fn = "all_x";
             out.line("%s n%d = %s::%s();", vt.c_str(), nx.id, vt.c_str(), init_fn);
             if (nx.store_vec8) {
-                out.line("ivl_rt::Vec8<%u> s8_%d = ivl_rt::Vec8<%u>::all_z();", nx.width, nx.id, nx.width);
+                std::string s8_init = dly ? delayed_x8(nx.width)
+                                          : "ivl_rt::Vec8<" + std::to_string(nx.width) + ">::all_z()";
+                out.line("ivl_rt::Vec8<%u> s8_%d = %s;", nx.width, nx.id, s8_init.c_str());
             }
             if (nx.is_forced) {
                 unsigned nw = (nx.width + 63) / 64;
@@ -800,8 +818,12 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
         if (needs_resolv && nx.vtype != IVL_VT_REAL) {
             bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
             for (size_t d = 0; d < nx.drivers.size(); ++d) {
+                bool dly_d = is_delayed(nx.drivers[d]);
                 if (is_wired) {
-                    out.line("%s drv_%d_%zu = %s::all_z();", vec4_type(nx.width).c_str(), nx.id, d, vec4_type(nx.width).c_str());
+                    out.line("%s drv_%d_%zu = %s::%s();", vec4_type(nx.width).c_str(), nx.id, d, vec4_type(nx.width).c_str(),
+                             dly_d ? "all_x" : "all_z");
+                } else if (dly_d) {
+                    out.line("ivl_rt::Vec8<%u> drv_%d_%zu = %s;", nx.width, nx.id, d, delayed_x8(nx.width).c_str());
                 } else {
                     out.line("ivl_rt::Vec8<%u> drv_%d_%zu = ivl_rt::Vec8<%u>::all_z();", nx.width, nx.id, d, nx.width);
                 }
@@ -917,6 +939,9 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             if (!opt.nex_events[nx.id].empty()) {
                 if (!is_real) {
                     out.line("uint8_t _ob = (%s).bit0(), _nb = (%s).bit0();", old_expr, new_expr);
+                } else {
+                    // -0.0 to 0.0 is stored, but is not a change that wakes anyone.
+                    out.line("if (%s != %s) {", old_expr, new_expr);
                 }
                 for (const auto& ew : opt.nex_events[nx.id]) {
                     switch (ew.kind) {
@@ -934,6 +959,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                             break;
                     }
                 }
+                if (is_real) out.line("}");
             }
             // Structural FFs
             for (int32_t fid : opt.nex_ff_clk[nx.id]) {
@@ -1033,7 +1059,11 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             out.line("}");
             out.line("void release_n%d(bool _is_reg) {", nx.id);
             out.indent++;
-            out.line("if (_is_reg) unf_%d = n%d;", nx.id, nx.id);
+            if (nx.is_cassigned) {
+                out.line("if (_is_reg && !ca_active_%d) unf_%d = n%d;", nx.id, nx.id, nx.id);
+            } else {
+                out.line("if (_is_reg) unf_%d = n%d;", nx.id, nx.id);
+            }
             out.line("fmask_%d = false; set_n%d(unf_%d);", nx.id, nx.id, nx.id);
             out.indent--;
             out.line("}");
@@ -1057,7 +1087,12 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
 
             out.line("void release_n%d(int64_t _off, unsigned _pw, bool _is_reg) {", nx.id);
             out.indent++;
-            out.line("if (_is_reg) {");
+            // A variable with an active procedural assign returns to its value.
+            if (nx.is_cassigned) {
+                out.line("if (_is_reg && !ca_active_%d) {", nx.id);
+            } else {
+                out.line("if (_is_reg) {");
+            }
             out.indent++;
             out.line("auto _cur = ivl_rt::apply_force_mask(unf_%d, fval_%d, fmask_%d);", nx.id, nx.id, nx.id);
             out.line("unf_%d = _cur;", nx.id);

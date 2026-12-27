@@ -1934,3 +1934,8 @@ tgtcpp_dumpvars			vvp_tests/tgtcpp_dumpvars.json
 tgtcpp_stop		vvp_tests/tgtcpp_stop.json
 tgtcpp_monitor_off		vvp_tests/tgtcpp_monitor_off.json
 tgtcpp_monitor		vvp_tests/tgtcpp_monitor.json
+tgtcpp_release_assign		vvp_tests/tgtcpp_release_assign.json
+tgtcpp_signed_delay		vvp_tests/tgtcpp_signed_delay.json
+tgtcpp_init_select_event	vvp_tests/tgtcpp_init_select_event.json
+tgtcpp_delayed_initial		vvp_tests/tgtcpp_delayed_initial.json
+tgtcpp_real_negzero		vvp_tests/tgtcpp_real_negzero.json
