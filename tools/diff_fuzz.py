@@ -296,15 +296,16 @@ def filter_stdout(text):
     ) + "\n"
 
 
-def run_one(prefix, src_path, vcd_path, fst_path, tmpdir, mode="vvp"):
+def run_one(prefix, src_path, vcd_path, fst_path, tmpdir, mode="vvp", candidate_cxx=None):
     ivl = os.path.join(prefix, "bin", "iverilog")
     vvp = os.path.join(prefix, "bin", "vvp")
     lib_dir = os.path.join(prefix, "lib", "ivl")
+    cxx_flags = [f"-pCXX={candidate_cxx}"] if (mode == "cpp" and candidate_cxx) else []
 
     if mode == "cpp":
         bin_out = os.path.join(tmpdir, "sim_cpp")
         subprocess.run(
-            [ivl, "-B", lib_dir, "-t", "cpp", "-o", bin_out, src_path],
+            [ivl, "-B", lib_dir, "-t", "cpp"] + cxx_flags + ["-o", bin_out, src_path],
             check=True, capture_output=True, text=True,
         )
         res_vcd = subprocess.run([bin_out], check=True, capture_output=True, text=True)
@@ -330,7 +331,7 @@ def run_one(prefix, src_path, vcd_path, fst_path, tmpdir, mode="vvp"):
     if mode == "cpp":
         bin_fst = os.path.join(tmpdir, "sim_fst_cpp")
         subprocess.run(
-            [ivl, "-B", lib_dir, "-t", "cpp", "-o", bin_fst, src_fst],
+            [ivl, "-B", lib_dir, "-t", "cpp"] + cxx_flags + ["-o", bin_fst, src_fst],
             check=True, capture_output=True, text=True,
         )
         res_fst = subprocess.run([bin_fst, "-fst"], check=True, capture_output=True, text=True)
@@ -364,6 +365,7 @@ def main():
         default="vvp",
         help="Candidate execution mode (default: vvp)",
     )
+    ap.add_argument("--candidate-cxx", default=None, help="Optional C++ compiler override (-pCXX=...) for cpp mode")
     ap.add_argument("--seeds", type=int, default=200, help="Number of random seeds to test")
     ap.add_argument("--start-seed", type=int, default=1, help="First seed number")
     args = ap.parse_args()
@@ -390,7 +392,8 @@ def main():
 
             b_out, b_vcd = run_one(args.baseline, base_src, base_vcd, base_fst, base_dir, mode="vvp")
             c_out, c_vcd = run_one(
-                args.candidate, cand_src, cand_vcd, cand_fst, cand_dir, mode=args.candidate_mode
+                args.candidate, cand_src, cand_vcd, cand_fst, cand_dir,
+                mode=args.candidate_mode, candidate_cxx=args.candidate_cxx,
             )
 
             if b_out != c_out:

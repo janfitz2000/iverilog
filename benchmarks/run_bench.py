@@ -33,11 +33,12 @@ def run_timed(cmd, cwd, runs):
     }
 
 
-def run_suite(prefix, bench_dir, runs, scale_sizes, mode="vvp", skip_lxt2=False):
+def run_suite(prefix, bench_dir, runs, scale_sizes, mode="vvp", skip_lxt2=False, candidate_cxx=None):
     ivl = os.path.join(prefix, "bin", "iverilog")
     vvp = os.path.join(prefix, "bin", "vvp")
     lib_dir = os.path.join(prefix, "lib", "ivl")
-    ivl_base = [ivl, "-B", lib_dir] + (["-t", "cpp"] if mode == "cpp" else [])
+    cxx_flags = [f"-pCXX={candidate_cxx}"] if (mode == "cpp" and candidate_cxx) else []
+    ivl_base = [ivl, "-B", lib_dir] + (["-t", "cpp"] + cxx_flags if mode == "cpp" else [])
     vvp_base = [vvp, "-M-", "-M", lib_dir]
     out_ext = "bin" if mode == "cpp" else "vvp"
     size_key = "bin_bytes" if mode == "cpp" else "vvp_bytes"
@@ -135,6 +136,7 @@ def main():
         default="vvp",
         help="Candidate execution mode (default: vvp)",
     )
+    ap.add_argument("--candidate-cxx", default=None, help="Optional C++ compiler override (-pCXX=...) for cpp mode")
     ap.add_argument("--runs", type=int, default=3, help="Runs per benchmark (median reported)")
     ap.add_argument(
         "--scale",
@@ -150,7 +152,10 @@ def main():
     else:
         scale_sizes = [int(x) for x in args.scale.split(",") if x.strip()]
 
-    cand = run_suite(args.candidate, bench_dir, args.runs, scale_sizes, mode=args.candidate_mode)
+    cand = run_suite(
+        args.candidate, bench_dir, args.runs, scale_sizes,
+        mode=args.candidate_mode, candidate_cxx=args.candidate_cxx,
+    )
     base = (
         run_suite(
             args.baseline,

@@ -140,12 +140,22 @@ installfiles: cpp.tgt cpp.conf cpp-s.conf libivl_rt.a pch_O2/ivl_rt.hpp.gch | in
 	$(INSTALL_DATA) ./cpp-s.conf "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp-s.conf"
 	$(INSTALL_DATA) ./libivl_rt.a "$(DESTDIR)$(libdir)/ivl$(suffix)/libivl_rt.a"
 	$(INSTALL_DATA) $(srcdir)/runtime/ivl_rt.hpp "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/ivl_rt.hpp"
+	$(INSTALL_DATA) $(srcdir)/runtime/ivl_rt.cpp "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/ivl_rt.cpp"
+	$(INSTALL_DATA) $(srcdir)/runtime/ftlc_zlib/zlib.h "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/ftlc_zlib/zlib.h"
+	$(INSTALL_DATA) $(VPI_SRCDIR)/fstapi.h "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst/fstapi.h"
+	$(INSTALL_DATA) $(VPI_SRCDIR)/fstapi.c "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst/fstapi.c"
+	$(INSTALL_DATA) $(VPI_SRCDIR)/lz4.h "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst/lz4.h"
+	$(INSTALL_DATA) $(VPI_SRCDIR)/lz4.c "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst/lz4.c"
+	$(INSTALL_DATA) $(VPI_SRCDIR)/fastlz.h "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst/fastlz.h"
+	$(INSTALL_DATA) $(VPI_SRCDIR)/fastlz.c "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst/fastlz.c"
 	$(INSTALL_DATA) ./pch_O2/ivl_rt.hpp "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/pch_O2/ivl_rt.hpp"
 	$(INSTALL_DATA) ./pch_O2/ivl_rt.hpp.gch "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/pch_O2/ivl_rt.hpp.gch"
 
 installdirs: $(srcdir)/../mkinstalldirs
 	$(srcdir)/../mkinstalldirs "$(DESTDIR)$(libdir)/ivl$(suffix)"
 	$(srcdir)/../mkinstalldirs "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/pch_O2"
+	$(srcdir)/../mkinstalldirs "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/ftlc_zlib"
+	$(srcdir)/../mkinstalldirs "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst"
 
 uninstall:
 	rm -f "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp.tgt" \
@@ -153,6 +163,14 @@ uninstall:
 	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp-s.conf" \
 	      "$(DESTDIR)$(libdir)/ivl$(suffix)/libivl_rt.a" \
 	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/ivl_rt.hpp" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/ivl_rt.cpp" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/ftlc_zlib/zlib.h" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst/fstapi.h" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst/fstapi.c" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst/lz4.h" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst/lz4.c" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst/fastlz.h" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/fst/fastlz.c" \
 	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/pch_O2/ivl_rt.hpp" \
 	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/pch_O2/ivl_rt.hpp.gch"
 

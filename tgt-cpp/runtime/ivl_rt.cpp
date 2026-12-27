@@ -939,6 +939,12 @@ void WaveDumper::open_and_write_header(void* sim, uint64_t now) {
         char ts[64];
         std::snprintf(ts, sizeof(ts), "\t%u%s\n", scale, units_names[udx]);
         fstWriterSetTimescaleFromString(fst_ctx, ts);
+#ifdef IVL_RT_FTLC_NO_ZLIB
+        if (format == DumpFormat::FST_ZLIB) {
+            std::fprintf(stderr, "FST warning: -fst-space requires zlib; using LZ4 packing.\n");
+            format = DumpFormat::FST_LZ4;
+        }
+#endif
         if (format == DumpFormat::FST_ZLIB) {
             fstWriterSetPackType(fst_ctx, FST_WR_PT_ZLIB);
             fstWriterSetRepackOnClose(fst_ctx, 1);

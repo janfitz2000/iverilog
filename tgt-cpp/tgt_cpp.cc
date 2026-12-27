@@ -64,6 +64,12 @@ static int run_compiler(const std::vector<std::string>& args) {
     return 1;
 }
 
+static bool is_ftlc_compiler(const std::string& cxx) {
+    size_t slash = cxx.rfind('/');
+    std::string base = (slash == std::string::npos) ? cxx : cxx.substr(slash + 1);
+    return base == "ftlc" || base.rfind("ftlc-", 0) == 0;
+}
+
 } // namespace
 
 extern "C" DLLEXPORT int target_design(ivl_design_t des) {
@@ -80,7 +86,10 @@ extern "C" DLLEXPORT int target_design(ivl_design_t des) {
     const char* default_cxx_c = ivl_design_flag(des, "IVL_CPP_CXX");
     std::string default_cxx = (default_cxx_c && *default_cxx_c) ? std::string(default_cxx_c) : "g++";
     const char* user_cxx_c = ivl_design_flag(des, "CXX");
-    std::string cxx = (user_cxx_c && *user_cxx_c) ? std::string(user_cxx_c) : default_cxx;
+    const char* env_cxx_c = std::getenv("IVL_CPP_CXX");
+    std::string cxx = (user_cxx_c && *user_cxx_c)
+                          ? std::string(user_cxx_c)
+                          : ((env_cxx_c && *env_cxx_c) ? std::string(env_cxx_c) : default_cxx);
 
     const char* opt_c = ivl_design_flag(des, "OPT");
     std::string opt_flag = (opt_c && *opt_c) ? std::string(opt_c) : "-O2";
@@ -127,30 +136,61 @@ extern "C" DLLEXPORT int target_design(ivl_design_t des) {
     // 3. Invoke C++ compiler to build native simulation binary
     std::string rtdir = find_runtime_dir(des);
     std::vector<std::string> cmd;
-    cmd.push_back(cxx);
-    cmd.push_back("-std=c++20");
-    cmd.push_back(opt_flag);
-    cmd.push_back("-Wno-unused-variable");
-    cmd.push_back("-Wno-unused-label");
-    cmd.push_back("-I" + rtdir + "/cpp_rt");
+    if (is_ftlc_compiler(cxx)) {
+        // FTLC compiles all sources directly into a static executable (no .a / .gch / -lz).
+        cmd.push_back(cxx);
+        cmd.push_back(opt_flag);
+        cmd.push_back("-Wno-unused-variable");
+        cmd.push_back("-Wno-unused-label");
+        cmd.push_back("-I" + rtdir + "/cpp_rt");
 
-    // Use precompiled header when OPT == -O2 and using default compiler and .gch exists
-    std::string pch_hdr = rtdir + "/cpp_rt/pch_O2/ivl_rt.hpp";
-    std::string pch_gch = pch_hdr + ".gch";
-    if (opt_flag == "-O2" && cxx == default_cxx && access(pch_gch.c_str(), R_OK) == 0) {
-        cmd.push_back("-include");
-        cmd.push_back(pch_hdr);
-    }
+        std::string fst_c = rtdir + "/cpp_rt/fst/fstapi.c";
+        bool use_fst = ir.has_dumpvars && (access(fst_c.c_str(), R_OK) == 0);
+        if (use_fst) {
+            cmd.push_back("-Wno-deprecated-declarations");
+            cmd.push_back("-DIVL_RT_HAVE_FST=1");
+            cmd.push_back("-DIVL_RT_FTLC_NO_ZLIB=1");
+            cmd.push_back("-DHAVE_LIBPTHREAD=1");
+            cmd.push_back("-DFST_WRITER_PARALLEL=1");
+            cmd.push_back("-I" + rtdir + "/cpp_rt/ftlc_zlib");
+            cmd.push_back("-I" + rtdir + "/cpp_rt/fst");
+        }
 
-    cmd.push_back(cpp_path);
-    cmd.push_back("-o");
-    cmd.push_back(out_path);
-    cmd.push_back(rtdir + "/libivl_rt.a");
-    if (have_zlib) {
-        cmd.push_back("-lz");
+        cmd.push_back(cpp_path);
+        cmd.push_back(rtdir + "/cpp_rt/ivl_rt.cpp");
+        if (use_fst) {
+            cmd.push_back(fst_c);
+            cmd.push_back(rtdir + "/cpp_rt/fst/lz4.c");
+            cmd.push_back(rtdir + "/cpp_rt/fst/fastlz.c");
+        }
+        cmd.push_back("-o");
+        cmd.push_back(out_path);
+    } else {
+        cmd.push_back(cxx);
+        cmd.push_back("-std=c++20");
+        cmd.push_back(opt_flag);
+        cmd.push_back("-Wno-unused-variable");
+        cmd.push_back("-Wno-unused-label");
+        cmd.push_back("-I" + rtdir + "/cpp_rt");
+
+        // Use precompiled header when OPT == -O2 and using default compiler and .gch exists
+        std::string pch_hdr = rtdir + "/cpp_rt/pch_O2/ivl_rt.hpp";
+        std::string pch_gch = pch_hdr + ".gch";
+        if (opt_flag == "-O2" && cxx == default_cxx && access(pch_gch.c_str(), R_OK) == 0) {
+            cmd.push_back("-include");
+            cmd.push_back(pch_hdr);
+        }
+
+        cmd.push_back(cpp_path);
+        cmd.push_back("-o");
+        cmd.push_back(out_path);
+        cmd.push_back(rtdir + "/libivl_rt.a");
+        if (have_zlib) {
+            cmd.push_back("-lz");
+        }
+        cmd.push_back("-lpthread");
+        cmd.push_back("-lm");
     }
-    cmd.push_back("-lpthread");
-    cmd.push_back("-lm");
 
     int rc = run_compiler(cmd);
     if (!keep_cpp && rc == 0) {
