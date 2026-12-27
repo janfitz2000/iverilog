@@ -2,29 +2,56 @@
 #include "design_ir.h"
 #include "emit.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <string>
-#include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#endif
 
 namespace {
 
-static std::string find_runtime_dir(ivl_design_t des) {
+// Path of the file this code generator was loaded from, or "" if unknown.
+static std::string module_path() {
+#ifdef _WIN32
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCSTR>(&target_design), &mod)) {
+        return "";
+    }
+    char buf[4096];
+    DWORD len = GetModuleFileNameA(mod, buf, sizeof buf);
+    if (len == 0 || len >= sizeof buf) return "";
+    std::string p(buf, len);
+    for (char& c : p) {
+        if (c == '\\') c = '/';
+    }
+    return p;
+#else
     Dl_info dli{};
-    if (dladdr(reinterpret_cast<const void*>(&target_design), &dli) != 0 && dli.dli_fname) {
-        std::string p(dli.dli_fname);
-        size_t slash = p.rfind('/');
-        if (slash != std::string::npos) {
-            std::string dir = p.substr(0, slash);
-            std::string rt_hdr = dir + "/cpp_rt/ivl_rt.hpp";
-            if (access(rt_hdr.c_str(), R_OK) == 0) {
-                return dir;
-            }
+    if (dladdr(reinterpret_cast<const void*>(&target_design), &dli) == 0 || !dli.dli_fname) return "";
+    return dli.dli_fname;
+#endif
+}
+
+static std::string find_runtime_dir(ivl_design_t des) {
+    std::string p = module_path();
+    size_t slash = p.rfind('/');
+    if (slash != std::string::npos) {
+        std::string dir = p.substr(0, slash);
+        std::string rt_hdr = dir + "/cpp_rt/ivl_rt.hpp";
+        if (access(rt_hdr.c_str(), R_OK) == 0) {
+            return dir;
         }
     }
     const char* libdir = ivl_design_flag(des, "IVL_CPP_LIBDIR");
@@ -37,6 +64,42 @@ static bool flag_is_true(const char* v) {
     return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "yes") == 0;
 }
 
+#ifdef _WIN32
+// _spawnvp() joins the arguments with spaces and the child splits them again,
+// so quote each one the way the C runtime's command line parser expects.
+static std::string quote_arg(const std::string& s) {
+    if (!s.empty() && s.find_first_of(" \t\"") == std::string::npos) return s;
+    std::string out = "\"";
+    size_t slashes = 0;
+    for (char c : s) {
+        if (c == '\\') {
+            slashes += 1;
+            continue;
+        }
+        // Backslashes are only special in front of a quote.
+        out.append(c == '"' ? 2 * slashes + 1 : slashes, '\\');
+        slashes = 0;
+        out += c;
+    }
+    out.append(2 * slashes, '\\');
+    return out + "\"";
+}
+
+static int run_compiler(const std::vector<std::string>& args) {
+    std::vector<std::string> quoted;
+    for (const auto& s : args) quoted.push_back(quote_arg(s));
+    std::vector<const char*> argv;
+    for (const auto& s : quoted) argv.push_back(s.c_str());
+    argv.push_back(nullptr);
+
+    intptr_t rc = _spawnvp(_P_WAIT, args[0].c_str(), argv.data());
+    if (rc == -1) {
+        std::fprintf(stderr, "tgt-cpp: cannot run '%s': %s\n", args[0].c_str(), std::strerror(errno));
+        return 127;
+    }
+    return static_cast<int>(rc);
+}
+#else
 static int run_compiler(const std::vector<std::string>& args) {
     std::vector<char*> argv;
     argv.reserve(args.size() + 1);
@@ -63,11 +126,12 @@ static int run_compiler(const std::vector<std::string>& args) {
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return 1;
 }
+#endif
 
 static bool is_ftlc_compiler(const std::string& cxx) {
-    size_t slash = cxx.rfind('/');
+    size_t slash = cxx.find_last_of("/\\");
     std::string base = (slash == std::string::npos) ? cxx : cxx.substr(slash + 1);
-    return base == "ftlc" || base.rfind("ftlc-", 0) == 0;
+    return base == "ftlc" || base == "ftlc.exe" || base.rfind("ftlc-", 0) == 0;
 }
 
 } // namespace
@@ -176,10 +240,17 @@ extern "C" DLLEXPORT int target_design(ivl_design_t des) {
         cmd.push_back("-Wno-unused-label");
         cmd.push_back("-I" + rtdir + "/cpp_rt");
 
-        // Use precompiled header when OPT == -O2 and using default compiler and .gch exists
+        // Use precompiled header when OPT == -O2 and using default compiler and .gch exists.
+        // Not with clang (the default compiler also built this file): its precompiled
+        // headers refer back to the header in the build tree, which need not exist any more.
+#ifdef __clang__
+        const bool pch_ok = false;
+#else
+        const bool pch_ok = true;
+#endif
         std::string pch_hdr = rtdir + "/cpp_rt/pch_O2/ivl_rt.hpp";
         std::string pch_gch = pch_hdr + ".gch";
-        if (opt_flag == "-O2" && cxx == default_cxx && access(pch_gch.c_str(), R_OK) == 0) {
+        if (pch_ok && opt_flag == "-O2" && cxx == default_cxx && access(pch_gch.c_str(), R_OK) == 0) {
             cmd.push_back("-include");
             cmd.push_back(pch_hdr);
         }
@@ -195,6 +266,10 @@ extern "C" DLLEXPORT int target_design(ivl_design_t des) {
         }
         cmd.push_back("-lpthread");
         cmd.push_back("-lm");
+#ifdef _WIN32
+        // Match the usual 8 MiB; the Windows default is 1 MiB.
+        cmd.push_back("-Wl,--stack,8388608");
+#endif
     }
 
     int rc = run_compiler(cmd);

@@ -12,6 +12,7 @@ depends=("${MINGW_PACKAGE_PREFIX}-cc-libs"
          "${MINGW_PACKAGE_PREFIX}-readline"
          "${MINGW_PACKAGE_PREFIX}-bzip2"
          "${MINGW_PACKAGE_PREFIX}-zlib")
+optdepends=("${MINGW_PACKAGE_PREFIX}-cc: compiled simulation mode (iverilog -O1/-O2/-O3)")
 makedepends=("gperf"
              "man-db"
              "bison"

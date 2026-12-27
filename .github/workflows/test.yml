@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - master
+      - claude/adoring-brown-jf4tem
   # All pull_requests trigger a retest.
   pull_request:
   workflow_dispatch:
@@ -47,6 +48,10 @@ jobs:
       run: |
         make check-installed
 
+    - name: Test compiled mode
+      run: |
+        sh tools/cpp_smoke.sh "$(sed -n 's/^suffix = *//p' Makefile)"
+
 
   lin:
     strategy:
@@ -87,6 +92,10 @@ jobs:
     - name: Test
       run:
         make check-installed
+
+    - name: Test compiled mode
+      run: |
+        sh tools/cpp_smoke.sh "$(sed -n 's/^suffix = *//p' Makefile)"
 
     - name: Documentation
       run: |
@@ -152,6 +161,10 @@ jobs:
     - name: Test
       run: |
         make check-installed
+
+    - name: Test compiled mode
+      run: |
+        sh tools/cpp_smoke.sh "$(sed -n 's/^suffix = *//p' Makefile)"
 
     - uses: actions/upload-artifact@v7
       with:
@@ -220,6 +233,10 @@ jobs:
     - name: Test
       run: |
         make check-installed
+
+    - name: Test compiled mode
+      run: |
+        sh tools/cpp_smoke.sh "$(sed -n 's/^suffix = *//p' Makefile)"
 
     - uses: actions/upload-artifact@v7
       with:
