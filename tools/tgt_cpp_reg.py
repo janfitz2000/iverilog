@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 
 STATUSES = (
@@ -202,6 +203,19 @@ def collect_tests(ivtest_dir, filter_re=None):
             if pat.search(t["full_key"]) or pat.search(t["key"])
         ]
     return all_tests
+
+
+def parse_shard(text):
+    """Parse --shard "I/N" (0 <= I < N)."""
+    m = re.fullmatch(r"(\d+)/(\d+)", text)
+    if not m or not int(m.group(1)) < int(m.group(2)):
+        raise argparse.ArgumentTypeError(f"expected I/N with 0 <= I < N, got {text!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+def shard_tests(tests, index, count):
+    """Stable partition by test key, so a key shared by two suites stays together."""
+    return [t for t in tests if zlib.crc32(t["key"].encode()) % count == index]
 
 
 def _prepare_run_dir(run_dir, ivtest_dir):
@@ -444,13 +458,13 @@ def main():
     )
     ap.add_argument(
         "--baseline",
-        default="/home/antigravity/iverilog-baseline",
-        help="Baseline iverilog install prefix (default: /home/antigravity/iverilog-baseline)",
+        required=True,
+        help="Baseline iverilog install prefix",
     )
     ap.add_argument(
         "--candidate",
-        default="/home/antigravity/iverilog-install",
-        help="Candidate iverilog install prefix (default: /home/antigravity/iverilog-install)",
+        required=True,
+        help="Candidate iverilog install prefix",
     )
     ap.add_argument(
         "--ivtest-dir",
@@ -460,7 +474,7 @@ def main():
     ap.add_argument(
         "--cxx",
         default=None,
-        help="Optional C++ compiler override (-pCXX=..., e.g. g++ or /home/antigravity/.local/bin/ftlc)",
+        help="Optional C++ compiler override (-pCXX=..., e.g. g++ or ftlc)",
     )
     ap.add_argument(
         "--jobs",
@@ -472,6 +486,13 @@ def main():
         "--filter",
         default=None,
         help="Optional regex filter on test key (matches suite:key or key)",
+    )
+    ap.add_argument(
+        "--shard",
+        type=parse_shard,
+        default=None,
+        metavar="I/N",
+        help="Run only shard I of N (0-based), applied after --filter",
     )
     ap.add_argument(
         "--json-out",
@@ -498,7 +519,13 @@ def main():
     args = ap.parse_args()
 
     ivtest_dir = os.path.abspath(args.ivtest_dir)
+    args.baseline = os.path.abspath(args.baseline)
+    args.candidate = os.path.abspath(args.candidate)
     tests = collect_tests(ivtest_dir, filter_re=args.filter)
+    if args.shard:
+        tests = shard_tests(tests, *args.shard)
+    if not tests:
+        ap.error("no tests selected")
     print(
         f"Running {len(tests)} tests (jobs={args.jobs}, cxx={args.cxx or 'default'}, "
         f"baseline={args.baseline}, candidate={args.candidate})..."
@@ -543,6 +570,7 @@ def main():
                 "cxx": args.cxx,
                 "jobs": args.jobs,
                 "filter": args.filter,
+                "shard": "%d/%d" % args.shard if args.shard else None,
                 "strict_warnings": args.strict_warnings,
             },
             "elapsed_s": round(elapsed_total, 2),

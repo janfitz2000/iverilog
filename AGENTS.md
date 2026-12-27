@@ -1,9 +1,9 @@
 # AGENTS.md — Guide for AI Coding Agents & Developers
 
-This fork of Icarus Verilog provides a **dual-mode simulation architecture** while maintaining 100% backward compatibility with upstream `iverilog`/`vvp`:
+This fork of Icarus Verilog provides a **dual-mode simulation architecture**. The default `vvp` flow is meant to stay compatible with upstream `iverilog`/`vvp`; what has been tested (2026-12-27) is 1,923/1,923 `ivtest/vvp_reg.py` and 83/83 `ivtest/vpi_reg.pl`:
 
-1. **Interpreted mode (`vvp`, default / `-O0`)**: Full IEEE 1364-2005 / IEEE 1800 SystemVerilog and VPI/cocotb coverage, accelerated by Phase 1a `ivl` O(N²) compiler fixes and Phase 1b `vvp` runtime + LZ4 FST optimizations.
-2. **AOT compiled mode (`tgt-cpp`, `-O1` / `-O2` / `-O3` or `-t cpp`)**: Compiles the elaborated `ivl_target.h` netlist into standalone C++20 native simulation executables for **15×–200×** simulation speedup (with optional ultra-fast **FTLC** compilation via `-pCXX=ftlc` / `IVL_CPP_CXX=ftlc`). Unsupported constructs emit a clean `tgt-cpp: sorry:` diagnostic rather than silently miscompiling.
+1. **Interpreted mode (`vvp`, default / `-O0`)**: The upstream language and VPI coverage, plus Phase 1a `ivl` O(N²) compiler fixes and Phase 1b `vvp` runtime + LZ4 FST optimizations. Measured simulation speedup over upstream `vvp`: 1.27× (geomean of benchmarks `01`–`04`).
+2. **AOT compiled mode (`tgt-cpp`, `-O1` / `-O2` / `-O3` or `-t cpp`)**: Compiles the elaborated `ivl_target.h` netlist into standalone C++20 native simulation executables. Measured with `g++` on the repository's benchmarks, simulation is **6×–54×** faster than upstream `vvp` (16.9× geomean of `01`–`04`; about 65×–71× for a 5× longer run of `03_procedural_tb`). `g++` takes 0.4–6 s to compile these benchmarks, so **short simulations are slower end to end than `vvp`**. **FTLC** (`-pCXX=ftlc` / `IVL_CPP_CXX=ftlc`) is an optional faster compiler. Unsupported constructs are meant to stop with a `tgt-cpp: sorry:` diagnostic; a wrong result without one is a bug.
 
 ---
 
@@ -16,9 +16,11 @@ Always build **out-of-tree** into a dedicated install prefix so candidate builds
 autoconf
 
 # 2. Out-of-tree configure, build, and install
-mkdir -p /home/antigravity/iverilog-build
-cd /home/antigravity/iverilog-build
-/home/antigravity/iverilog/configure --prefix=/home/antigravity/iverilog-install
+SRC=$PWD                          # this repository
+PREFIX=$HOME/iverilog-install     # candidate install
+mkdir -p "$SRC/../iverilog-build"
+cd "$SRC/../iverilog-build"
+"$SRC/configure" --prefix="$PREFIX"
 make -j$(nproc)
 make install
 ```
@@ -28,7 +30,7 @@ make install
 `iverilog` and `vvp` default to their compiled-in `libdir`, which can accidentally cross-contaminate baseline vs candidate runs if `PATH` or default search paths overlap. **Always** pass explicit isolation flags when invoking installed binaries directly:
 
 ```bash
-PREFIX=/home/antigravity/iverilog-install
+PREFIX=$HOME/iverilog-install
 LIB=$PREFIX/lib/ivl
 
 # iverilog: -B overrides the ivl/target/module search directory
@@ -46,11 +48,11 @@ $PREFIX/bin/vvp -M- -M $LIB sim.vvp
 
 | Flag / Env Var | Behavior |
 |---|---|
-| *(default)* or `-O0` | Target `vvp` bytecode interpreter (full IEEE / VPI coverage). |
+| *(default)* or `-O0` | Target `vvp` bytecode interpreter (upstream language and VPI coverage). |
 | `-O1`, `-O2`, `-O3` | Target `tgt-cpp` AOT backend and pass `-O1` / `-O2` / `-O3` to the C++ compiler (produces a native executable directly at `-o <path>`). |
 | `-t cpp` | Explicitly select `tgt-cpp` backend (defaults to `-pOPT=-O2`). |
 | `-pOPT=-O0..-O3` | Override C++ optimization level when using `-t cpp`. |
-| `-pCXX=<compiler>` | Override C++ compiler (default: `g++`). Use `-pCXX=ftlc` (or full path e.g. `-pCXX=/home/antigravity/.local/bin/ftlc`) for FTLC direct-source compilation. |
+| `-pCXX=<compiler>` | Override C++ compiler (default: `g++`). Use `-pCXX=ftlc` (or full path e.g. `-pCXX=/path/to/ftlc`) for FTLC direct-source compilation. |
 | `IVL_CPP_CXX=<compiler>` | Environment variable fallback for `-pCXX=...` (e.g. `IVL_CPP_CXX=ftlc`). Precedence: `-pCXX` > `IVL_CPP_CXX` > build-time default `g++`. |
 | `-pemit_only=1` | Emit generated C++ source to `-o <path>` without invoking the C++ compiler. |
 | `-pkeep_cpp=1` | Keep generated `<out>.cpp` alongside the compiled binary (normally removed on success; always kept on C++ compile error). |
@@ -74,15 +76,18 @@ Run the compiled binary directly (`./sim_bin [flags]`):
 ## When to Use `tgt-cpp` vs `vvp`
 
 ### Use `tgt-cpp` (`-O2` / `-t cpp`) for:
-- Synthesizable & behavioral RTL, gate-level netlists, and Verilog/SV testbenches needing 15×–200× faster simulation.
+- Synthesizable & behavioral RTL, gate-level netlists, and Verilog/SV testbenches that run long enough to repay the C++ compile time.
 - Full 4-state (`0/1/X/Z`) narrow (`1..64`-bit) and wide (`>64`-bit) vectors (`Vec4<W>`), `===`/`!==`, `casez`/`casex`, signed/unsigned arithmetic, shifts, and `?:` X-select blending.
 - Stratified IEEE 1364-2005 event regions (Active, Inactive `#0`, NBA `<=`, Monitor/Strobe, Postponed waveform dump).
 - Multi-driver `tri`/`wand`/`wor` nets with 8-level IEEE drive strengths, part-select continuous assigns, inertial `#delay` and `#(rise, fall, decay)` delays, transport NBA `<= #delay`, procedural `force`/`release` and `assign`/`deassign`.
 - Automatic/recursive functions, `$random`/`$urandom`, `$time`/`$realtime`/`$timeformat`/`%t`, `$finish`/`$stop`, `$display`/`$write`/`$strobe`/`$monitor`, `$dumpfile`/`$dumpvars` (VCD & parallel LZ4 FST).
 
 ### Use `vvp` (`-O0` / default) for (clean `tgt-cpp: sorry:` list):
-`tgt-cpp` explicitly rejects unsupported constructs with `tgt-cpp: sorry: <reason>` and non-zero exit status:
+`tgt-cpp` rejects unsupported constructs with `tgt-cpp: sorry: <reason>` and non-zero exit status. About a third of the non-VPI `ivtest` cases end this way. The list is not exhaustive:
 - **VPI / cocotb** external C modules (`-m <vpi_module>`).
+- **`$error`, `$fatal`, `$info`, `$warning`** (and other system tasks not listed above).
+- **`void` functions**.
+- **Event-controlled non-blocking assignment** (`q <= @(posedge clk) d;`).
 - **UDPs** (user-defined primitives) and **MOS/tran bidirectional switches** (`tran`, `rtran`, `pmos`, `nmos`, `cmos`, etc.).
 - **Specify blocks & timing checks** (`$setup`, `$hold`, SDF back-annotation).
 - **File I/O & memory loading** (`$readmemh`/`$readmemb`, `$fopen`/`$fwrite`/`$fscanf`).
@@ -99,100 +104,117 @@ Run the compiled binary directly (`./sim_bin [flags]`):
 > - `ivtest/vvp_reg.py` tests the **`vvp` interpreter** (`-O0`).
 > - `tools/tgt_cpp_reg.py` tests the **`tgt-cpp` AOT backend** (`-t cpp`) against baseline `iverilog`/`vvp`.
 
+The commands below use these variables. The baseline is an upstream build of the fork point, commit `f3017be`, installed into its own prefix.
+
+```bash
+SRC=$PWD                            # this repository
+BASE=$HOME/iverilog-baseline        # upstream baseline install
+PREFIX=$HOME/iverilog-install       # candidate install
+FTLC=$HOME/.local/bin/ftlc          # optional
+```
+
+FTLC results in this section marked *reported* come from the author of the backend. FTLC was not available for the 2026-12-27 measurements, so they have **not been independently verified**.
+
 ### 1. `tgt-cpp` Full Regression Suite (All 5 `ivtest` Lists)
-Runs all non-VPI `normal` tests across `regress-vvp.list`, `regress-ivl1.list`, `regress-vlg.list`, `regress-sv.list`, and `regress-synth.list` (`-S`):
+Runs all non-VPI `normal` tests across `regress-vvp.list`, `regress-ivl1.list`, `regress-vlg.list`, `regress-sv.list`, and `regress-synth.list` (`-S`). `--baseline` and `--candidate` are required:
 
 ```bash
 # Default (g++)
-/home/antigravity/iverilog/tools/tgt_cpp_reg.py \
-  --baseline /home/antigravity/iverilog-baseline \
-  --candidate /home/antigravity/iverilog-install \
-  --jobs 4
+$SRC/tools/tgt_cpp_reg.py --baseline $BASE --candidate $PREFIX --jobs 4
 
 # With FTLC
-/home/antigravity/iverilog/tools/tgt_cpp_reg.py \
-  --baseline /home/antigravity/iverilog-baseline \
-  --candidate /home/antigravity/iverilog-install \
-  --cxx /home/antigravity/.local/bin/ftlc \
-  --jobs 4
+$SRC/tools/tgt_cpp_reg.py --baseline $BASE --candidate $PREFIX --cxx $FTLC --jobs 4
 
 # Filtered subset + JSON report + strict warning check
-/home/antigravity/iverilog/tools/tgt_cpp_reg.py \
+$SRC/tools/tgt_cpp_reg.py --baseline $BASE --candidate $PREFIX \
   --filter '^(vvp|synth):' --strict-warnings --json-out /tmp/tgt_cpp_reg.json
+
+# One of four shards (0/4 .. 3/4), split by test key
+$SRC/tools/tgt_cpp_reg.py --baseline $BASE --candidate $PREFIX --shard 0/4
 ```
 
-Verified full-suite status (3,444 non-VPI `normal` tests across all 5 `ivtest` lists vs baseline `vvp`):
-- **`PASS`: 2,294** | **`SORRY`: 1,122** | **`IVL_SORRY`: 4** | **`WARN_ONLY`: 6**
-- **Hard failures: 0** (`COMP_CRASH=0`, `COMP_TO=0`, `CPP_ERR=0`, `SIM_CRASH=0`, `SIM_TO=0`, `0` real silent bugs)
-- **Benign `MISMATCH`: 18** (6 VCD/LXT info/warning diffs, 3 runtime warning-only diffs, 3 `tgt-cpp` succeeds where `vvp` emits `SORRY:` on `$strobe`/`$monitor` expressions, 4 legal IEEE same-timestamp process-ordering diffs, 2 minor `vvp` quirks: `genvar_inc_dec` width padding and `sv_unit1c` `buf(a,b)` on undriven `z`).
-- All 44 newly-fixed regression tests and all 8 independent-audit reproducers (16/16 across `g++` and `ftlc`) verified bit-for-bit identical on both default `g++` and `ftlc`.
+Full-suite status, `g++`, **measured 2026-12-27** on commit `7094b7f` (3,444 tests):
+
+| Status | Count |
+|---|---:|
+| `PASS` | 2,292 |
+| `SORRY` | 1,122 |
+| `MISMATCH` | 19 |
+| `WARN_ONLY` | 6 |
+| `IVL_SORRY` | 4 |
+| `CPP_COMP_ERR` | 1 |
+
+`MISMATCH` and `CPP_COMP_ERR` are hard failures, so this run exits non-zero. Some mismatches are expected differences (for example, `vvp` printing `SORRY:` for a `$strobe`/`$monitor` expression that `tgt-cpp` handles); not every one has been shown to be benign. CI therefore gates on `--filter '^synth:|^vvp:[c-z]'` and only reports the full suite.
 
 ### 2. `vvp` Regression Suite (`ivtest/vvp_reg.py`)
 Tests `iverilog` + `vvp` (`-O0`) against upstream gold files (must be run with `ivtest/` as cwd and candidate `bin/` first on `PATH`):
 
 ```bash
-cd /home/antigravity/iverilog/ivtest
-PATH="/home/antigravity/iverilog-install/bin:$PATH" python3 vvp_reg.py regress-vvp.list
+cd $SRC/ivtest
+PATH="$PREFIX/bin:$PATH" python3 vvp_reg.py
+PATH="$PREFIX/bin:$PATH" perl vpi_reg.pl
 ```
 
-Verified `vvp` regression status: **1,923 / 1,923 PASS** (`0` failures).
+Measured 2026-12-27: `vvp_reg.py` **1,923 / 1,923**, `vpi_reg.pl` **83 / 83**.
 
 ### 3. Differential Equivalence Fuzzer (`tools/diff_fuzz.py`)
-Generates seeded IEEE 1364-2005 testbenches (4-state ops, 2-state SV `int`/`bit`, drive-strength part-selects, `#(rise,fall,decay)` delays, recursive `function automatic`, `$random`/`$urandom`, `$realtime`/`%t`, `$finish` unwind) and verifies exact stdout, canonical VCD value-trace, and FST equivalence against baseline `vvp`:
+`--mode template|random|both` (default `both`) selects the generator; `--seeds` applies to each.
+
+- `random`: structurally random designs (widths 1–200, nested signed/unsigned expressions, continuous assigns, `always @*`, clocked NBAs). Compares stdout only. Seeds on which the baseline `ivl` asserts are skipped and counted.
+- `template`: one fixed testbench with random literals and widths (4-state ops, strengths, delays, force/release, `$random`). Compares stdout, the VCD value trace and the FST value trace. The FST comparison needs `fst2vcd` (GTKWave); without it the summary says FST content was not compared.
+
+A failing seed's directory is kept and its path printed. `--jobs N` runs seeds in parallel.
 
 ```bash
-# Test tgt-cpp (g++)
-python3 /home/antigravity/iverilog/tools/diff_fuzz.py \
-  --baseline /home/antigravity/iverilog-baseline \
-  --candidate /home/antigravity/iverilog-install \
-  --candidate-mode cpp --seeds 100
+# tgt-cpp (g++)
+python3 $SRC/tools/diff_fuzz.py --baseline $BASE --candidate $PREFIX \
+  --candidate-mode cpp --seeds 100 --jobs 4
 
-# Test tgt-cpp (FTLC)
-python3 /home/antigravity/iverilog/tools/diff_fuzz.py \
-  --baseline /home/antigravity/iverilog-baseline \
-  --candidate /home/antigravity/iverilog-install \
-  --candidate-mode cpp --candidate-cxx /home/antigravity/.local/bin/ftlc --seeds 200
+# tgt-cpp (FTLC)
+python3 $SRC/tools/diff_fuzz.py --baseline $BASE --candidate $PREFIX \
+  --candidate-mode cpp --candidate-cxx $FTLC --seeds 200
 
-# Test optimized vvp
-python3 /home/antigravity/iverilog/tools/diff_fuzz.py \
-  --baseline /home/antigravity/iverilog-baseline \
-  --candidate /home/antigravity/iverilog-install \
+# Optimized vvp
+python3 $SRC/tools/diff_fuzz.py --baseline $BASE --candidate $PREFIX \
   --candidate-mode vvp --seeds 200
 ```
 
-Verified fuzzer status: **100/100 PASS** (`g++`) and **200/200 PASS** (`ftlc`) across stdout + canonical VCD + FST.
+Measured 2026-12-27 on commit `7094b7f`:
+
+| Run | Result |
+|---|---|
+| `random`, `vvp` mode, 200 seeds | 200 pass |
+| `random`, `cpp` mode, 8 seeds | **7 fail** (`/` or `%` with a constant left operand yields 0 where the result is `x`, reproduced with a `32'sd2` left operand in a continuous assign) |
+| `template`, `vvp` and `cpp` (`g++`) mode, 10 seeds each | all pass |
+| `template`, `ftlc`, 200 seeds | *reported* pass (stdout + VCD; FST content was not compared then) |
 
 ### 4. Benchmark Suite (`benchmarks/run_bench.py`)
 Compares compile time, simulation time, and output checksums across benchmarks `01`–`05` plus scaled netlist `N=1024`:
 
 ```bash
 # tgt-cpp (g++)
-python3 /home/antigravity/iverilog/benchmarks/run_bench.py \
-  --baseline /home/antigravity/iverilog-baseline \
-  --candidate /home/antigravity/iverilog-install \
+python3 $SRC/benchmarks/run_bench.py --baseline $BASE --candidate $PREFIX \
   --candidate-mode cpp --runs 3
 
 # tgt-cpp (FTLC)
-python3 /home/antigravity/iverilog/benchmarks/run_bench.py \
-  --baseline /home/antigravity/iverilog-baseline \
-  --candidate /home/antigravity/iverilog-install \
-  --candidate-mode cpp --candidate-cxx /home/antigravity/.local/bin/ftlc --runs 3
+python3 $SRC/benchmarks/run_bench.py --baseline $BASE --candidate $PREFIX \
+  --candidate-mode cpp --candidate-cxx $FTLC --runs 3
 ```
 
-Verified benchmark speedups vs upstream baseline `vvp` (100% checksum `MATCH` on all benchmarks):
+Simulation speedup over upstream `vvp` (output checksums matched). `g++` columns **measured 2026-12-27** on a shared 4-core machine; FTLC columns are *reported* and unverified:
 
-| Benchmark | `tgt-cpp` (`g++ -O2`) | `tgt-cpp` (`ftlc`) | `ftlc` Compile (s) |
-|---|---:|---:|---:|
-| `01_rtl_datapath` | **33.07×** | **31.66×** | 0.13 s |
-| `02_gate_structural` | **5.63×** | **6.24×** | 0.16 s |
-| `03_procedural_tb` | **56.86×** | **73.04×** | 0.09 s |
-| `04_event_delay_nba` | **6.44×** | **5.35×** | 0.15 s |
-| `05_wave_none` | **34.64×** | **39.65×** | 0.15 s |
-| `05_wave_vcd` | **14.53×** | **15.88×** | 0.22 s |
-| `05_wave_fst` | **17.56×** | **22.00×** | 0.21 s |
-| **Geomean (`01`–`04` core)** | **16.16×** | **16.67×** | — |
-| **Geomean (`01`–`05` all 6)** | **16.09×** | **17.32×** | — |
-| `06_scale` (`N=1024` compile) | 115.28 s | **0.93 s** | 0.93 s |
+| Benchmark | `g++ -O2` speedup | `g++` compile (s) | `ftlc` speedup (*reported*) | `ftlc` compile (s, *reported*) |
+|---|---:|---:|---:|---:|
+| `01_rtl_datapath` | 35.6× | 2.8 | 31.66× | 0.13 |
+| `02_gate_structural` | 7.0× | 2.0 | 6.24× | 0.16 |
+| `03_procedural_tb` | 54.2× | 0.4 | 73.04× | 0.09 |
+| `04_event_delay_nba` | 6.1× | 4.4 | 5.35× | 0.15 |
+| `05_wave_none` | 28.3× | 2.6 | 39.65× | 0.15 |
+| `05_wave_vcd` | 14.6× | 5.8 | 15.88× | 0.22 |
+| `05_wave_fst` | 16.4× | 5.7 | 22.00× | 0.21 |
+| Geomean (`01`–`04`) | 16.9× | — | 16.67× | — |
+
+Upstream `vvp` runs each of these in under 3.1 s, so with `g++` several of them are slower compile-plus-run than `vvp`. For `06_scale` (`N=1024`) the author reports compile times of 115.28 s (`g++`) and 0.93 s (`ftlc`); not re-measured.
 
 ---
 

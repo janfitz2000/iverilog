@@ -11,11 +11,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The upstream baseline below is built from an older commit.
+          fetch-depth: 0
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y autoconf automake bison flex gperf zlib1g-dev libbz2-dev
+          sudo apt-get install -y autoconf automake bison flex gperf zlib1g-dev libbz2-dev gtkwave
 
       - name: Configure and build out-of-tree (-O2)
         run: |
@@ -34,6 +37,56 @@ jobs:
           python3 vvp_reg.py
           perl vpi_reg.pl
           python3 fst_enum.py --reader="$GITHUB_WORKSPACE/../build/ivtest/fst_enum_reader" || true
+
+      - name: Build upstream baseline (fork point)
+        env:
+          BASELINE_COMMIT: f3017be
+        run: |
+          git worktree add --detach ../baseline-src "$BASELINE_COMMIT"
+          cd ../baseline-src
+          sh autoconf.sh
+          mkdir -p ../baseline-build
+          cd ../baseline-build
+          CFLAGS="-O2" CXXFLAGS="-O2" "$GITHUB_WORKSPACE/../baseline-src/configure" --prefix="$GITHUB_WORKSPACE/../baseline"
+          make -j$(nproc)
+          make install
+
+      # Gate on a subset. The full suite still has known differences from the
+      # baseline (see AGENTS.md), so it is run below as a report only.
+      - name: tgt-cpp regression (gating subset)
+        run: |
+          python3 tools/tgt_cpp_reg.py \
+            --baseline "$GITHUB_WORKSPACE/../baseline" \
+            --candidate "$GITHUB_WORKSPACE/../install" \
+            --jobs "$(nproc)" \
+            --filter '^synth:|^vvp:[c-z]'
+
+      - name: Differential fuzzer (vvp and tgt-cpp)
+        run: |
+          for mode in vvp cpp; do
+            python3 tools/diff_fuzz.py \
+              --baseline "$GITHUB_WORKSPACE/../baseline" \
+              --candidate "$GITHUB_WORKSPACE/../install" \
+              --candidate-mode "$mode" --seeds 25 --jobs "$(nproc)"
+          done
+
+      - name: tgt-cpp regression (full suite, report only)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          python3 tools/tgt_cpp_reg.py \
+            --baseline "$GITHUB_WORKSPACE/../baseline" \
+            --candidate "$GITHUB_WORKSPACE/../install" \
+            --jobs "$(nproc)" \
+            --json-out "$RUNNER_TEMP/tgt_cpp_reg.json"
+
+      - name: Upload tgt-cpp regression report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgt-cpp-regression
+          path: ${{ runner.temp }}/tgt_cpp_reg.json
+          if-no-files-found: ignore
 
       - name: Benchmark smoke check
         run: |
