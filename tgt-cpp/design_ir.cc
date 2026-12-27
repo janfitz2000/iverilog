@@ -1197,6 +1197,12 @@ void DesignIR::rebuild_nexus_metadata() {
         if (nx.has_vec8 && !nx.is_const && !nx.is_dead && nx.used_in_fmt_v) {
             nx.store_vec8 = true;
         }
+        // A lone highz0/highz1 driver turns 0 or 1 into z, which only the
+        // strength path does.
+        if (!nx.is_const && !nx.is_dead && nx.vtype != IVL_VT_REAL && nx.drivers.size() == 1 &&
+            (nx.drivers[0].str0 == IVL_DR_HiZ || nx.drivers[0].str1 == IVL_DR_HiZ)) {
+            nx.store_vec8 = true;
+        }
     }
     auto out_demands_vec8 = [&](int32_t out_nex) -> bool {
         if (out_nex < 0) return false;
