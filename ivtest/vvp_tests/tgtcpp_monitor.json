@@ -1,0 +1,5 @@
+{
+    "type"   : "normal",
+    "source" : "tgtcpp_monitor.v",
+    "gold"   : "tgtcpp_monitor"
+}

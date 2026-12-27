@@ -55,6 +55,15 @@ struct ScopeInfo {
     std::vector<int32_t> auto_arrays;
 };
 
+// A $monitor argument watched for value changes: bits [lo, lo+width) of a
+// nexus or array word; width 0 is the whole object.
+struct MonWatch {
+    int32_t mon_id = -1;
+    uint64_t word = 0;
+    unsigned lo = 0;
+    unsigned width = 0;
+};
+
 struct SignalInfo {
     int32_t id = -1;
     ivl_signal_t sig = nullptr;
@@ -75,6 +84,7 @@ struct SignalInfo {
     bool read_in_proc = false;
     bool used_in_fmt_v = false;
     int32_t dump_var_id = -1; // index in WaveDumper::vars if dumpable
+    std::vector<MonWatch> mon_watch; // watched words of a variable array
 };
 
 struct NexInfo {
@@ -101,6 +111,7 @@ struct NexInfo {
     int32_t fg1_wire = -1;
     bool fg1_driven = false;
     bool fg1_internal = false;
+    std::vector<MonWatch> mon_watch;
     std::vector<DriverRef> drivers;
     std::vector<int32_t> sig_ids; // all signals attached to this canonical nexus
     std::vector<int32_t> dump_var_ids;
@@ -197,6 +208,7 @@ struct DesignIR {
     std::vector<EventInfo> events;
     std::vector<ProcInfo> procs;
     std::vector<DynLink> dyn_links;
+    std::vector<ivl_statement_t> monitor_stmts; // indexed by monitor id
 
     std::unordered_map<ivl_scope_t, int32_t> scope_map;
     std::unordered_map<ivl_signal_t, int32_t> sig_map;
@@ -226,6 +238,7 @@ private:
     void prescan_expr(ivl_expr_t ex);
     void rebuild_nexus_metadata();
     void resolve_nexuses();
+    void collect_monitor_watches();
     void classify_processes();
 };
 

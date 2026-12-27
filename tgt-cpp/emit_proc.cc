@@ -74,6 +74,30 @@ static std::string arr_wt_expr(const DesignIR& ir, const SignalInfo& si) {
     return "arr_" + std::to_string(si.id);
 }
 
+// Lines to put before and after a write to a variable array, so that a change
+// to a $monitor'ed word is seen even if a later write restores it.
+static std::pair<std::string, std::string> arr_mon_hooks(const DesignIR& ir, const SignalInfo& si,
+                                                         const std::string& self_prefix) {
+    std::string pre, post;
+    for (size_t k = 0; k < si.mon_watch.size(); ++k) {
+        const MonWatch& w = si.mon_watch[k];
+        std::string word = self_prefix + arr_wt_expr(ir, si) + "[" + std::to_string(w.word) + "]";
+        std::string old = "_mo" + std::to_string(k);
+        pre += "auto " + old + " = " + word + "; ";
+        std::string a = old, b = word;
+        if (w.width && !si.is_real) {
+            std::string sel = "ivl_rt::part_select<" + std::to_string(w.width) + ">(";
+            std::string tail = ", " + std::to_string(w.lo) + ", false)";
+            a = sel + a + tail;
+            b = sel + b + tail;
+        }
+        std::string same = si.is_real ? "ivl_rt::real_eeq(" + a + ", " + b + ")" : a + ".eeq(" + b + ")";
+        post += "if (" + self_prefix + "mon_id == " + std::to_string(w.mon_id) + " && !" + same + ") " +
+                self_prefix + "mon_touch(); ";
+    }
+    return {pre, post};
+}
+
 static std::string full_scope_name(ivl_scope_t sc) {
     if (!sc) return "";
     const char* n = ivl_scope_name(sc);
@@ -94,7 +118,6 @@ struct ProcEmitGlobal {
 
     int next_nba_id = 0;
     int next_strobe_id = 0;
-    int next_monitor_id = 0;
     int next_fork_id = 0;
     int next_tmp_id = 0;
     bool has_nb_trigger = false;
@@ -219,6 +242,8 @@ static void emit_lval_write(std::ostringstream& os, const std::string& ind,
         std::string a = self_prefix + arr_wt_expr(ir, si);
         os << ind << "if (!" << idx_var << ".has_xz() && ivl_rt::vec4_to_index(" << idx_var << ") < " << si.array_count << "ULL) {\n";
         os << ind << "  uint64_t _iu = ivl_rt::vec4_to_index(" << idx_var << ");\n";
+        auto mon = arr_mon_hooks(ir, si, self_prefix);
+        if (!mon.first.empty()) os << ind << "  " << mon.first << "\n";
         if (part_ex) {
             uint64_t coff = 0;
             if (!ivl_expr_signed(part_ex) && extract_const_u64(part_ex, coff) && coff < 65536) {
@@ -233,6 +258,7 @@ static void emit_lval_write(std::ostringstream& os, const std::string& ind,
         } else {
             os << ind << "  " << a << "[_iu] = " << v << ";\n";
         }
+        if (!mon.second.empty()) os << ind << "  " << mon.second << "\n";
         if (!si.is_auto) {
             for (int32_t tid : opt.arr_comb_fanout[sid]) {
                 os << ind << "  " << self_prefix << "mark_comb_dirty(" << tid << ");\n";
@@ -588,7 +614,8 @@ static void emit_stmt_assign(std::ostringstream& os, const std::string& ind,
             } else {
                 os << ind << "  uint64_t _iu = ivl_rt::vec4_to_index(" << idx_v << ");\n";
                 os << ind << "  if (!" << idx_v << ".has_xz() && _iu < " << si.array_count << "ULL) {\n";
-                os << ind << "    " << arr_wt_expr(ir, si) << "[_iu] = _rv;\n";
+                auto mon = arr_mon_hooks(ir, si, "");
+                os << ind << "    " << mon.first << arr_wt_expr(ir, si) << "[_iu] = _rv; " << mon.second << "\n";
                 if (!si.is_auto) {
                     for (int32_t tid : g.opt.arr_comb_fanout[sid]) {
                         os << ind << "    mark_comb_dirty(" << tid << ");\n";
@@ -824,7 +851,8 @@ static void emit_stmt_assign_nb(std::ostringstream& os, const std::string& ind,
                 decl << "    }\n";
             } else {
                 decl << "    if (!_p.idx_xz_0 && _p.idx_0 < " << si.array_count << "ULL) {\n";
-                decl << "      self->" << arr_wt_expr(ir, si) << "[_p.idx_0] = _p.val;\n";
+                auto mon = arr_mon_hooks(ir, si, "self->");
+                decl << "      " << mon.first << "self->" << arr_wt_expr(ir, si) << "[_p.idx_0] = _p.val; " << mon.second << "\n";
                 if (!si.is_auto) {
                     for (int32_t tid : g.opt.arr_comb_fanout[sid]) {
                         decl << "      self->mark_comb_dirty(" << tid << ");\n";
@@ -889,6 +917,8 @@ static void emit_stmt_assign_nb(std::ostringstream& os, const std::string& ind,
                     } else {
                         decl << "    if (!_p.idx_xz_" << i << " && _p.idx_" << i << " < " << si.array_count << "ULL) {\n";
                         std::string dst = "self->" + arr_wt_expr(ir, si) + "[_p.idx_" + std::to_string(i) + "]";
+                        auto mon = arr_mon_hooks(ir, si, "self->");
+                        if (!mon.first.empty()) decl << "      " << mon.first << "\n";
                         if (part_ex) {
                             uint64_t coff = 0;
                             if (!ivl_expr_signed(part_ex) && extract_const_u64(part_ex, coff) && coff < 65536) {
@@ -901,6 +931,7 @@ static void emit_stmt_assign_nb(std::ostringstream& os, const std::string& ind,
                         } else {
                             decl << "      " << dst << " = " << sl << ";\n";
                         }
+                        if (!mon.second.empty()) decl << "      " << mon.second << "\n";
                         if (!si.is_auto) {
                             for (int32_t tid : g.opt.arr_comb_fanout[sid]) {
                                 decl << "      self->mark_comb_dirty(" << tid << ");\n";
@@ -1085,13 +1116,14 @@ static void emit_stmt_stask(std::ostringstream& os, const std::string& ind,
 
     // $monitor*
     if (std::strcmp(name, "$monitoron") == 0) {
-        if (ir.has_monitor) os << ind << "monitor_on = true; monitor_first = true; monitor_flush_once = false;\n";
+        if (ir.has_monitor) os << ind << "monitor_off = false; if (mon_cb) mon_schedule();\n";
         return;
     }
     if (std::strcmp(name, "$monitoroff") == 0) {
         if (ir.has_monitor) {
-            os << ind << "if (monitor_on && monitor_hash_fn && (monitor_first || monitor_hash_fn(this) != monitor_hash)) monitor_flush_once = true;\n";
-            os << ind << "monitor_on = false;\n";
+            // A display already triggered in this time step still happens.
+            os << ind << "if (!monitor_off && !mon_pending && monitor_hash_fn && monitor_hash_fn(this) != monitor_hash) mon_schedule();\n";
+            os << ind << "monitor_off = true;\n";
         }
         return;
     }
@@ -1099,7 +1131,7 @@ static void emit_stmt_stask(std::ostringstream& os, const std::string& ind,
         char suf = name[8];
         if (suf == '\0' || suf == 'b' || suf == 'o' || suf == 'h') {
             char def_fmt = (suf == '\0') ? 'd' : suf;
-            int mid = g.next_monitor_id++;
+            int mid = int(std::find(ir.monitor_stmts.begin(), ir.monitor_stmts.end(), st) - ir.monitor_stmts.begin());
             std::ostringstream decl;
             decl << "  uint64_t monitor_hash_" << mid << "() {\n";
             decl << "    uint64_t _h = 1469598103934665603ULL;\n";
@@ -1125,17 +1157,14 @@ static void emit_stmt_stask(std::ostringstream& os, const std::string& ind,
             decl << "  }\n";
             decl << "  static uint64_t monitor_hash_cb_" << mid << "(void* _s) { return static_cast<Sim*>(_s)->monitor_hash_" << mid << "(); }\n";
             decl << "  void run_monitor_" << mid << "() {\n";
-            decl << "    bool _allow = monitor_on || monitor_flush_once;\n";
-            decl << "    monitor_flush_once = false;\n";
-            decl << "    if (!_allow) return;\n";
-            decl << "    uint64_t _h = monitor_hash_" << mid << "();\n";
-            decl << "    if (!monitor_first && _h == monitor_hash) return;\n";
-            decl << "    monitor_first = false; monitor_hash = _h;\n";
+            decl << "    mon_pending = false;\n";
+            decl << "    monitor_hash = monitor_hash_" << mid << "();\n";
             emit_format_call(decl, "    ", ir, st, cur_scope_id, -1, def_fmt, true, "");
             decl << "  }\n";
-            decl << "  static void monitor_cb_" << mid << "(void* _s) { static_cast<Sim*>(_s)->run_monitor_" << mid << "(); }\n";
+            decl << "  static void monitor_cb_" << mid << "(void* _s, uint32_t, uint32_t _gen) { Sim* self = static_cast<Sim*>(_s); if (_gen == self->mon_gen) self->run_monitor_" << mid << "(); }\n";
             g.monitor_decls.push_back(decl.str());
-            os << ind << "monitor_first = true; monitor_flush_once = true; monitor_hash_fn = monitor_hash_cb_" << mid << "; sched.monitor_hook = monitor_cb_" << mid << ";\n";
+            // Replaces the previous monitor, but keeps the $monitoroff state.
+            os << ind << "++mon_gen; mon_id = " << mid << "; mon_cb = monitor_cb_" << mid << "; monitor_hash_fn = monitor_hash_cb_" << mid << "; sched.monitor_hook = monitor_hook_cb; mon_schedule();\n";
             return;
         }
     }
@@ -2052,11 +2081,20 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
     out.line("uint8_t t0_armed[%zu] = {};", std::max<size_t>(1, ir.procs.size()));
     out.line("static void arm_t0_cb(void* _s, uint32_t _pid, uint32_t) { static_cast<Sim*>(_s)->t0_armed[_pid] = 1; }");
     if (ir.has_monitor) {
-        out.line("bool monitor_on = true;");
-        out.line("bool monitor_first = true;");
-        out.line("bool monitor_flush_once = false;");
+        out.line("bool monitor_off = false;");
+        out.line("bool mon_pending = false;");
+        out.line("int mon_id = -1;");
+        out.line("uint32_t mon_gen = 0;");
+        out.line("void (*mon_cb)(void*, uint32_t, uint32_t) = nullptr;");
+        out.line("void mon_schedule() { mon_pending = true; sched.push_rosync(mon_cb, 0, mon_gen); }");
+        out.line("void mon_touch() { if (!monitor_off && !mon_pending) mon_schedule(); }");
         out.line("uint64_t monitor_hash = 0;");
         out.line("uint64_t (*monitor_hash_fn)(void*) = nullptr;");
+        // End-of-step fallback for arguments without change events.
+        out.line("static void monitor_hook_cb(void* _s) {");
+        out.line("  Sim* self = static_cast<Sim*>(_s);");
+        out.line("  if (!self->monitor_off && !self->mon_pending && self->monitor_hash_fn(_s) != self->monitor_hash) self->mon_cb(_s, 0, self->mon_gen);");
+        out.line("}");
     }
     out.line("");
 
