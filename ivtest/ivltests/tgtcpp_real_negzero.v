@@ -1,10 +1,12 @@
 // A real going from -0.0 to 0.0 is not a value change, so @(r) does not wake.
 module t;
-  real r = 1;
+  real r;
   integer n = 0;
   always @(r) n = n + 1;
   initial begin
-    #1 r = -0.0;
+    r = 1;
+    #1 n = 0;
+    r = -0.0;
     #1 r = 0.0;
     #1;
     if (n !== 1) $display("FAILED: %0d events", n);
