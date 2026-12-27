@@ -2,7 +2,7 @@
 
 This fork extends upstream Icarus Verilog with a **dual-mode execution architecture**:
 
-- **Default / `-O0` (`vvp` interpreter):** the upstream flow with O(N²) compiler fixes (`ivl`), `vvp` runtime hot-path optimizations (measured 1.27× geomean on the core benchmarks), and LZ4-default FST waveform compression. Tested 2026-12-27: 1923/1923 `vvp_reg` and 83/83 `vpi_reg`.
+- **Default / `-O0` (`vvp` interpreter):** the upstream flow with O(N²) compiler fixes (`ivl`), `vvp` runtime hot-path optimizations (measured 1.27× geomean on the core benchmarks), and LZ4-default FST waveform compression. Tested 2026-12-27: 1943/1943 `vvp_reg` and 83/83 `vpi_reg`.
 - **`-O1` / `-O2` / `-O3` / `-t cpp` (`tgt-cpp` C++20 AOT backend):** Compiles Verilog designs into native C++20 simulation executables. With `g++`, simulation measured **6×–54×** faster than upstream `vvp` on the repository's benchmarks (16.9× core geomean), but compiling takes 0.4–6 s there, so **short simulations are slower end to end than `vvp`**. **FTLC** (`-pCXX=ftlc` / `IVL_CPP_CXX=ftlc`) is an optional faster compiler; its speed figures are reported by the author and not independently verified. About a third of `ivtest` cases are rejected with `tgt-cpp: sorry:`.
 
 For build isolation rules, full CLI reference, architecture map, and test/benchmark workflows, see **[`AGENTS.md`](AGENTS.md)**.

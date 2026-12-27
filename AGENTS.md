@@ -1,6 +1,6 @@
 # AGENTS.md — Guide for AI Coding Agents & Developers
 
-This fork of Icarus Verilog provides a **dual-mode simulation architecture**. The default `vvp` flow is meant to stay compatible with upstream `iverilog`/`vvp`; what has been tested (2026-12-27) is 1,923/1,923 `ivtest/vvp_reg.py` and 83/83 `ivtest/vpi_reg.pl`:
+This fork of Icarus Verilog provides a **dual-mode simulation architecture**. The default `vvp` flow is meant to stay compatible with upstream `iverilog`/`vvp`; what has been tested (2026-12-27) is 1,943/1,943 `ivtest/vvp_reg.py` and 83/83 `ivtest/vpi_reg.pl`:
 
 1. **Interpreted mode (`vvp`, default / `-O0`)**: The upstream language and VPI coverage, plus Phase 1a `ivl` O(N²) compiler fixes and Phase 1b `vvp` runtime + LZ4 FST optimizations. Measured simulation speedup over upstream `vvp`: 1.27× (geomean of benchmarks `01`–`04`).
 2. **AOT compiled mode (`tgt-cpp`, `-O1` / `-O2` / `-O3` or `-t cpp`)**: Compiles the elaborated `ivl_target.h` netlist into standalone C++20 native simulation executables. Measured with `g++` on the repository's benchmarks, simulation is **6×–54×** faster than upstream `vvp` (16.9× geomean of `01`–`04`; about 65×–71× for a 5× longer run of `03_procedural_tb`). `g++` takes 0.4–6 s to compile these benchmarks, so **short simulations are slower end to end than `vvp`**. **FTLC** (`-pCXX=ftlc` / `IVL_CPP_CXX=ftlc`) is an optional faster compiler. Unsupported constructs are meant to stop with a `tgt-cpp: sorry:` diagnostic; a wrong result without one is a bug.
@@ -133,18 +133,28 @@ $SRC/tools/tgt_cpp_reg.py --baseline $BASE --candidate $PREFIX \
 $SRC/tools/tgt_cpp_reg.py --baseline $BASE --candidate $PREFIX --shard 0/4
 ```
 
-Full-suite status, `g++`, **measured 2026-12-27** on commit `7094b7f` (3,444 tests):
+Full-suite status, `g++`, **measured 2026-12-27**, before (`7094b7f`) and after the audit fixes:
 
-| Status | Count |
-|---|---:|
-| `PASS` | 2,292 |
-| `SORRY` | 1,122 |
-| `MISMATCH` | 19 |
-| `WARN_ONLY` | 6 |
-| `IVL_SORRY` | 4 |
-| `CPP_COMP_ERR` | 1 |
+| Status | `7094b7f` | After fixes |
+|---|---:|---:|
+| `PASS` | 2,292 | 2,328 |
+| `SORRY` | 1,122 | 1,121 |
+| `MISMATCH` | 19 | 11 |
+| `WARN_ONLY` | 6 | 0 |
+| `IVL_SORRY` | 4 | 4 |
+| `CPP_COMP_ERR` | 1 | 0 |
+| Total | 3,444 | 3,464 |
 
-`MISMATCH` and `CPP_COMP_ERR` are hard failures, so this run exits non-zero. Some mismatches are expected differences (for example, `vvp` printing `SORRY:` for a `$strobe`/`$monitor` expression that `tgt-cpp` handles); not every one has been shown to be benign. CI therefore gates on `--filter '^synth:|^vvp:[c-z]'` and only reports the full suite.
+The 20 added tests are the `tgtcpp_*` regressions. `MISMATCH` is a hard failure, so this run still exits non-zero. The 11 that remain:
+
+- `br_gh508a`, `br_gh508b`, `pr587`, `pr2001162`: legal differences in same-time process order.
+- `br916a`, `br916b`, `pr1830834`: `vvp` prints `SORRY:` for a `$strobe`/`$monitor` expression that `tgt-cpp` handles.
+- `sv_unit1c`, `genvar_inc_dec`: believed to be `vvp` quirks (`buf` of `z`; display width of a constant-indexed signed value).
+- `br_gh710b`, `br_gh710c`: request LXT/LXT2 dumps, which `tgt-cpp` does not write.
+
+CI gates on `--filter '^synth:|^vvp:[c-z]'` and only reports the full suite.
+
+Known deliberate differences from `vvp`: on `wor`/`wand` nets the stronger driver wins (IEEE 1364-2005 7.10), and negative variable gate/net delays are sign-extended (9.7.1).
 
 ### 2. `vvp` Regression Suite (`ivtest/vvp_reg.py`)
 Tests `iverilog` + `vvp` (`-O0`) against upstream gold files (must be run with `ivtest/` as cwd and candidate `bin/` first on `PATH`):
@@ -155,7 +165,7 @@ PATH="$PREFIX/bin:$PATH" python3 vvp_reg.py
 PATH="$PREFIX/bin:$PATH" perl vpi_reg.pl
 ```
 
-Measured 2026-12-27: `vvp_reg.py` **1,923 / 1,923**, `vpi_reg.pl` **83 / 83**.
+Measured 2026-12-27: `vvp_reg.py` **1,943 / 1,943**, `vpi_reg.pl` **83 / 83**.
 
 ### 3. Differential Equivalence Fuzzer (`tools/diff_fuzz.py`)
 `--mode template|random|both` (default `both`) selects the generator; `--seeds` applies to each.
@@ -179,12 +189,14 @@ python3 $SRC/tools/diff_fuzz.py --baseline $BASE --candidate $PREFIX \
   --candidate-mode vvp --seeds 200
 ```
 
-Measured 2026-12-27 on commit `7094b7f`:
+Measured 2026-12-27:
 
 | Run | Result |
 |---|---|
 | `random`, `vvp` mode, 200 seeds | 200 pass |
-| `random`, `cpp` mode, 8 seeds | **7 fail** (`/` or `%` with a constant left operand yields 0 where the result is `x`, reproduced with a `32'sd2` left operand in a continuous assign) |
+| `random`, `cpp` mode, 8 seeds, on `7094b7f` | **7 fail** (`/` or `%` with a constant left operand gave 0 instead of `x`; since fixed) |
+| `random`, `cpp` mode, 50 seeds, after fixes | all pass |
+| `template`, `cpp` mode, 12 seeds, after fixes | all pass (VCD and FST content compared) |
 | `template`, `vvp` and `cpp` (`g++`) mode, 10 seeds each | all pass |
 | `template`, `ftlc`, 200 seeds | *reported* pass (stdout + VCD; FST content was not compared then) |
 
