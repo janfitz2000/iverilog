@@ -873,7 +873,11 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             out.line("}");
             out.line("void release_n%d(bool _is_reg) {", nx.id);
             out.indent++;
-            out.line("if (_is_reg) unf_%d = n%d;", nx.id, nx.id);
+            if (nx.is_cassigned) {
+                out.line("if (_is_reg && !ca_active_%d) unf_%d = n%d;", nx.id, nx.id, nx.id);
+            } else {
+                out.line("if (_is_reg) unf_%d = n%d;", nx.id, nx.id);
+            }
             out.line("fmask_%d = false; set_n%d(unf_%d);", nx.id, nx.id, nx.id);
             out.indent--;
             out.line("}");
@@ -897,7 +901,12 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
 
             out.line("void release_n%d(int64_t _off, unsigned _pw, bool _is_reg) {", nx.id);
             out.indent++;
-            out.line("if (_is_reg) {");
+            // A variable with an active procedural assign returns to its value.
+            if (nx.is_cassigned) {
+                out.line("if (_is_reg && !ca_active_%d) {", nx.id);
+            } else {
+                out.line("if (_is_reg) {");
+            }
             out.indent++;
             out.line("auto _cur = ivl_rt::apply_force_mask(unf_%d, fval_%d, fmask_%d);", nx.id, nx.id, nx.id);
             out.line("unf_%d = _cur;", nx.id);
