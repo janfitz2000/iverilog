@@ -20,6 +20,7 @@
 #include "delay.h"
 #include "part.h"
 #include "schedule.h"
+#include "slab.h"
 #include "vpi_priv.h"
 #include "vvp_net_sig.h"
 #include "config.h"
@@ -38,6 +39,29 @@
 #include "ivl_alloc.h"
 
 using namespace std;
+
+void* vvp_fun_delay::event_::slab_pool_(void*free_ptr)
+{
+      static const size_t DELAY_EV_CHUNK_COUNT = 65536 / sizeof(vvp_fun_delay::event_);
+      static slab_t<sizeof(vvp_fun_delay::event_), DELAY_EV_CHUNK_COUNT> delay_event_heap;
+      if (free_ptr) {
+	    delay_event_heap.free_slab(free_ptr);
+	    return 0;
+      }
+      return delay_event_heap.alloc_slab();
+}
+
+void* vvp_fun_delay::event_::operator new(std::size_t size)
+{
+      assert(size == sizeof(vvp_fun_delay::event_));
+      return slab_pool_(0);
+}
+
+void vvp_fun_delay::event_::operator delete(void*ptr)
+{
+      if (ptr)
+	    slab_pool_(ptr);
+}
 
 void vvp_delay_t::calculate_min_delay_()
 {
@@ -308,14 +332,18 @@ void vvp_fun_delay::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
 	    unsigned use_wid = use_vec4.size();
 	    if (bit.size() < use_wid) use_wid = bit.size();
 
-	      /* Scan the vectors looking for delays. Select the maximum
-	         delay encountered. */
-	    use_delay = delay_.get_delay(use_vec4.value(0), bit.value(0));
+	    if (delay_.is_uniform() && use_vec4.size() == bit.size()) {
+		  use_delay = use_vec4.eeq(bit) ? 0 : delay_.get_min_delay();
+	    } else {
+		    /* Scan the vectors looking for delays. Select the maximum
+		       delay encountered. */
+		  use_delay = delay_.get_delay(use_vec4.value(0), bit.value(0));
 
-	    for (unsigned idx = 1 ;  idx < use_wid ;  idx += 1) {
-		  vvp_time64_t tmp;
-		  tmp = delay_.get_delay(use_vec4.value(idx), bit.value(idx));
-		  if (tmp > use_delay) use_delay = tmp;
+		  for (unsigned idx = 1 ;  idx < use_wid ;  idx += 1) {
+			vvp_time64_t tmp;
+			tmp = delay_.get_delay(use_vec4.value(idx), bit.value(idx));
+			if (tmp > use_delay) use_delay = tmp;
+		  }
 	    }
       }
 
@@ -377,16 +405,20 @@ void vvp_fun_delay::recv_vec8(vvp_net_ptr_t port, const vvp_vector8_t&bit)
 	    unsigned use_wid = use_vec8.size();
 	    if (bit.size() < use_wid) use_wid = bit.size();
 
-	      /* Scan the vectors looking for delays. Select the maximum
-	         delay encountered. */
-	    use_delay = delay_.get_delay(use_vec8.value(0).value(),
-	                                 bit.value(0).value());
+	    if (use_vec8.size() == bit.size() && use_vec8.eeq(bit)) {
+		  use_delay = 0;
+	    } else {
+		    /* Scan the vectors looking for delays. Select the maximum
+		       delay encountered. */
+		  use_delay = delay_.get_delay(use_vec8.value(0).value(),
+		                               bit.value(0).value());
 
-	    for (unsigned idx = 1 ;  idx < use_wid ;  idx += 1) {
-		  vvp_time64_t tmp;
-		  tmp = delay_.get_delay(use_vec8.value(idx).value(),
-		                         bit.value(idx).value());
-		  if (tmp > use_delay) use_delay = tmp;
+		  for (unsigned idx = 1 ;  idx < use_wid ;  idx += 1) {
+			vvp_time64_t tmp;
+			tmp = delay_.get_delay(use_vec8.value(idx).value(),
+			                       bit.value(idx).value());
+			if (tmp > use_delay) use_delay = tmp;
+		  }
 	    }
       }
 

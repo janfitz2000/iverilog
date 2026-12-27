@@ -232,12 +232,23 @@ void vvp_fun_signal4_sa::recv_vec4_pv(vvp_net_ptr_t ptr, const vvp_vector4_t&bit
       switch (ptr.port()) {
 	  case 0: // Normal input
 	    if (assign_mask_.size() == 0) {
-                  for (unsigned idx = 0 ;  idx < wid ;  idx += 1) {
-			if (base+idx >= bits4_.size()) break;
-			bits4_.set_bit(base+idx, bit.value(idx));
+		  bool changed = false;
+		  if (base + wid <= bits4_.size()) {
+			changed = bits4_.set_vec(base, bit);
+		  } else {
+			for (unsigned idx = 0 ;  idx < wid ;  idx += 1) {
+			      if (base+idx >= bits4_.size()) break;
+			      vvp_bit4_t nv = bit.value(idx);
+			      if (bits4_.value(base+idx) != nv) {
+				    bits4_.set_bit(base+idx, nv);
+				    changed = true;
+			      }
+			}
 		  }
-		  needs_init_ = false;
-		  ptr.ptr()->send_vec4(bits4_,0);
+		  if (needs_init_ || changed) {
+			needs_init_ = false;
+			ptr.ptr()->send_vec4(bits4_,0);
+		  }
 	    } else {
 		  bool changed = false;
 		  assert(bits4_.size() == assign_mask_.size());

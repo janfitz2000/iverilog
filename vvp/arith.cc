@@ -449,16 +449,7 @@ void vvp_arith_mult::recv_vec4(vvp_net_ptr_t ptr, const vvp_vector4_t&bit,
       uint64_t val = a * b;
       assert(wid_ <= 8*sizeof(val));
 
-      vvp_vector4_t vval (wid_);
-      for (unsigned idx = 0 ;  idx < wid_ ;  idx += 1) {
-	    if (val & 1)
-		  vval.set_bit(idx, BIT4_1);
-	    else
-		  vval.set_bit(idx, BIT4_0);
-
-	    val >>= 1;
-      }
-
+      vvp_vector4_t vval = vvp_vector4_t::from_uint64(wid_, val);
       ptr.ptr()->send_vec4(vval, 0);
 }
 

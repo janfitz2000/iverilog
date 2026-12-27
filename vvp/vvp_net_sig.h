@@ -152,6 +152,7 @@ class automatic_signal_base : public vvp_signal_value, public vvp_net_fil_t {
 
     public:
       automatic_signal_base() { }
+      vvp_signal_value* as_signal_value() override { return this; }
 
 	// Make this variable a ref formal, by reserving a slot in the
 	// context for the vvp_var_ref that it is bound to.
@@ -472,6 +473,7 @@ class vvp_wire_base  : public vvp_net_fil_t, public vvp_signal_value {
 
         // Support for $countdrivers
       virtual vvp_bit4_t driven_value(unsigned idx) const;
+      vvp_signal_value* as_signal_value() override { return this; }
       virtual bool is_forced(unsigned idx) const;
 };
 

@@ -397,15 +397,16 @@ static void open_dumpfile(vpiHandle callh)
 	    fstWriterSetVersion(dump_file, "Icarus Verilog");
 	    sprintf(scale_buf, "\t%u%s\n", scale, units_names[udx]);
 	    fstWriterSetTimescaleFromString(dump_file, scale_buf);
-	      /* Set the faster dump type when requested. */
-	    if ((lxm_optimum_mode == LXM_SPEED) ||
-	        (lxm_optimum_mode == LXM_BOTH)) {
-		  fstWriterSetPackType(dump_file, 1);
-	    }
-	      /* Set the most effective compression when requested. */
+	      /* Default to fast LZ4 compression; keep ZLIB + repack for -fst-space. */
 	    if ((lxm_optimum_mode == LXM_SPACE) ||
 	        (lxm_optimum_mode == LXM_BOTH)) {
+		  fstWriterSetPackType(dump_file, FST_WR_PT_ZLIB);
 		  fstWriterSetRepackOnClose(dump_file, 1);
+	    } else {
+		  fstWriterSetPackType(dump_file, FST_WR_PT_LZ4);
+#ifdef FST_WRITER_PARALLEL
+		  fstWriterSetParallelMode(dump_file, 1);
+#endif
 	    }
       }
 }

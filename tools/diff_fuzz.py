@@ -190,7 +190,7 @@ def run_one(prefix, src_path, vcd_path, fst_path, tmpdir):
     lib_dir = os.path.join(prefix, "lib", "ivl")
     vvp_out = os.path.join(tmpdir, "sim.vvp")
     subprocess.run([ivl, "-B", lib_dir, "-o", vvp_out, src_path], check=True, capture_output=True, text=True)
-    res_vcd = subprocess.run([vvp, "-M", lib_dir, vvp_out], check=True, capture_output=True, text=True)
+    res_vcd = subprocess.run([vvp, "-M-", "-M", lib_dir, vvp_out], check=True, capture_output=True, text=True)
     vcd_events = canonicalize_vcd(vcd_path)
     out_vcd = filter_stdout(res_vcd.stdout)
 
@@ -200,7 +200,7 @@ def run_one(prefix, src_path, vcd_path, fst_path, tmpdir):
         fout.write(fin.read().replace(vcd_path, fst_path))
     vvp_fst = os.path.join(tmpdir, "sim_fst.vvp")
     subprocess.run([ivl, "-B", lib_dir, "-o", vvp_fst, src_fst], check=True, capture_output=True, text=True)
-    res_fst = subprocess.run([vvp, "-M", lib_dir, vvp_fst, "-fst"], check=True, capture_output=True, text=True)
+    res_fst = subprocess.run([vvp, "-M-", "-M", lib_dir, vvp_fst, "-fst"], check=True, capture_output=True, text=True)
     out_fst = filter_stdout(res_fst.stdout)
     if out_fst != out_vcd:
         raise RuntimeError(f"FST stdout differed from VCD stdout under {prefix}")

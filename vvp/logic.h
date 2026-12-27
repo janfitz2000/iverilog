@@ -40,8 +40,11 @@ class vvp_fun_boolean_ : public vvp_net_fun_t, protected vvp_gen_event_s {
                      vvp_context_t) override;
 
     protected:
+      void send_if_changed_(vvp_net_t*ptr, const vvp_vector4_t&result);
       vvp_vector4_t input_[4];
+      vvp_vector4_t last_out_;
       vvp_net_t*net_;
+      bool needs_init_;
 };
 
 class vvp_fun_and  : public vvp_fun_boolean_ {

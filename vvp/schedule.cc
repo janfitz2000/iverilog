@@ -155,7 +155,24 @@ struct del_thr_event_s : public event_s {
       vthread_t thr;
       void run_run(void) override;
       void single_step_display(void) override;
+
+      static void* operator new(size_t);
+      static void operator delete(void*);
 };
+
+static const size_t DEL_THR_CHUNK_COUNT = 8192 / sizeof(struct del_thr_event_s);
+static slab_t<sizeof(del_thr_event_s),DEL_THR_CHUNK_COUNT> del_thr_event_heap;
+
+inline void* del_thr_event_s::operator new(size_t size)
+{
+      assert(size == sizeof(del_thr_event_s));
+      return del_thr_event_heap.alloc_slab();
+}
+
+void del_thr_event_s::operator delete(void*dptr)
+{
+      del_thr_event_heap.free_slab(dptr);
+}
 
 void del_thr_event_s::run_run(void)
 {
@@ -467,7 +484,24 @@ struct propagate_vector4_event_s : public event_s {
 	/* Action */
       void run_run(void) override;
       void single_step_display(void) override;
+
+      static void* operator new(size_t);
+      static void operator delete(void*);
 };
+
+static const size_t PROP4_CHUNK_COUNT = 8192 / sizeof(struct propagate_vector4_event_s);
+static slab_t<sizeof(propagate_vector4_event_s),PROP4_CHUNK_COUNT> prop4_event_heap;
+
+inline void* propagate_vector4_event_s::operator new(size_t size)
+{
+      assert(size == sizeof(propagate_vector4_event_s));
+      return prop4_event_heap.alloc_slab();
+}
+
+void propagate_vector4_event_s::operator delete(void*dptr)
+{
+      prop4_event_heap.free_slab(dptr);
+}
 
 void propagate_vector4_event_s::run_run(void)
 {
@@ -491,7 +525,24 @@ struct propagate_real_event_s : public event_s {
 	/* Action */
       void run_run(void) override;
       void single_step_display(void) override;
+
+      static void* operator new(size_t);
+      static void operator delete(void*);
 };
+
+static const size_t PROPR_CHUNK_COUNT = 8192 / sizeof(struct propagate_real_event_s);
+static slab_t<sizeof(propagate_real_event_s),PROPR_CHUNK_COUNT> propr_event_heap;
+
+inline void* propagate_real_event_s::operator new(size_t size)
+{
+      assert(size == sizeof(propagate_real_event_s));
+      return propr_event_heap.alloc_slab();
+}
+
+void propagate_real_event_s::operator delete(void*dptr)
+{
+      propr_event_heap.free_slab(dptr);
+}
 
 void propagate_real_event_s::run_run(void)
 {

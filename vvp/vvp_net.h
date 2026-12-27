@@ -239,9 +239,12 @@ extern unsigned long multiply_with_carry(unsigned long a, unsigned long b,
  * No strength values are stored here, if strengths are needed, use a
  * collection of vvp_scalar_t objects instead.
  */
+class vvp_vector8_t;
+
 class vvp_vector4_t {
 
       friend vvp_vector4_t operator ~(const vvp_vector4_t&that);
+      friend vvp_vector4_t reduce4(const vvp_vector8_t&that);
       friend class vvp_vector4array_t;
       friend class vvp_vector4array_sa;
       friend class vvp_vector4array_aa;
@@ -367,6 +370,51 @@ class vvp_vector4_t {
       void copy_from_big_(const vvp_vector4_t&that);
       void copy_inverted_from_(const vvp_vector4_t&that);
 
+    public:
+	// Move constructor and move assignment (zero-copy for >64-bit vectors).
+      inline vvp_vector4_t(vvp_vector4_t&&that) noexcept
+      : size_(that.size_)
+      {
+	    if (size_ <= BITS_PER_WORD) {
+		  abits_val_ = that.abits_val_;
+		  bbits_val_ = that.bbits_val_;
+	    } else {
+		  abits_ptr_ = that.abits_ptr_;
+		  bbits_ptr_ = that.bbits_ptr_;
+		  that.size_ = 0;
+	    }
+      }
+
+      inline vvp_vector4_t& operator= (vvp_vector4_t&&that) noexcept
+      {
+	    if (this == &that)
+		  return *this;
+	    if (size_ > BITS_PER_WORD)
+		  delete[] abits_ptr_;
+	    size_ = that.size_;
+	    if (size_ <= BITS_PER_WORD) {
+		  abits_val_ = that.abits_val_;
+		  bbits_val_ = that.bbits_val_;
+	    } else {
+		  abits_ptr_ = that.abits_ptr_;
+		  bbits_ptr_ = that.bbits_ptr_;
+		  that.size_ = 0;
+	    }
+	    return *this;
+      }
+
+      static inline vvp_vector4_t from_uint64(unsigned wid, uint64_t val)
+      {
+	    assert(wid <= BITS_PER_WORD);
+	    vvp_vector4_t res;
+	    res.size_ = wid;
+	    unsigned long mask = (wid < BITS_PER_WORD) ? ((1UL << wid) - 1UL) : ~0UL;
+	    res.abits_val_ = static_cast<unsigned long>(val) & mask;
+	    res.bbits_val_ = 0;
+	    return res;
+      }
+
+    private:
       void allocate_words_(unsigned long inita, unsigned long initb);
 
 	// Values in the vvp_vector4_t are stored split across two
@@ -436,8 +484,16 @@ inline vvp_vector4_t& vvp_vector4_t::operator= (const vvp_vector4_t&that)
       if (this == &that)
 	    return *this;
 
-      if (size_ > BITS_PER_WORD)
+      if (size_ > BITS_PER_WORD) {
+	    if (that.size_ > BITS_PER_WORD &&
+	        words_for_bits_(size_) == words_for_bits_(that.size_)) {
+		  size_ = that.size_;
+		  unsigned words = words_for_bits_(size_);
+		  memcpy(abits_ptr_, that.abits_ptr_, 2 * words * sizeof(unsigned long));
+		  return *this;
+	    }
 	    delete[] abits_ptr_;
+      }
 
       copy_from_(that);
 
@@ -965,6 +1021,33 @@ class vvp_vector8_t {
       vvp_vector8_t(const vvp_vector8_t&that);
       vvp_vector8_t& operator= (const vvp_vector8_t&that);
 
+      inline vvp_vector8_t(vvp_vector8_t&&that) noexcept
+      : size_(that.size_)
+      {
+	    if (size_ <= sizeof(val_)) {
+		  memcpy(val_, that.val_, sizeof(val_));
+	    } else {
+		  ptr_ = that.ptr_;
+		  that.size_ = 0;
+	    }
+      }
+
+      inline vvp_vector8_t& operator= (vvp_vector8_t&&that) noexcept
+      {
+	    if (this == &that)
+		  return *this;
+	    if (size_ > sizeof(val_))
+		  delete[] ptr_;
+	    size_ = that.size_;
+	    if (size_ <= sizeof(val_)) {
+		  memcpy(val_, that.val_, sizeof(val_));
+	    } else {
+		  ptr_ = that.ptr_;
+		  that.size_ = 0;
+	    }
+	    return *this;
+      }
+
     private:
       unsigned size_;
       union {
@@ -1292,11 +1375,15 @@ class vvp_net_fun_t {
  * The filter object also provides an implementation hooks for
  * force/release.
  */
+class vvp_signal_value;
+
 class vvp_net_fil_t  : public vvp_vpi_callback {
 
     public:
       vvp_net_fil_t();
       virtual ~vvp_net_fil_t() override;
+
+      virtual vvp_signal_value* as_signal_value() { return nullptr; }
 
     public:
       enum prop_t { STOP=0, PROP, REPL };
@@ -1386,6 +1473,8 @@ class vvp_net_fil_t  : public vvp_vpi_callback {
 	// True if the next filter must propagate. Need this to allow
 	// the forced value to get through.
       bool force_propagate_;
+	// Cached fast-path flag: true iff force_mask_ has any set bit.
+      bool has_force_;
 	// force link back.
       class vvp_net_t*force_link_;
 };
@@ -1754,11 +1843,7 @@ inline bool vvp_net_fil_t::test_force_mask(unsigned bit) const
 
 inline bool vvp_net_fil_t::test_force_mask_is_zero(void) const
 {
-      if (force_mask_.size() == 0)
-	    return true;
-      if (force_mask_.is_zero())
-	    return true;
-      return false;
+      return !has_force_;
 }
 
 /*

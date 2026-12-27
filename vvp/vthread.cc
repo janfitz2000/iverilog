@@ -121,13 +121,17 @@ struct vthread_s {
       inline vvp_vector4_t pop_vec4(void)
       {
 	    assert(! stack_vec4_.empty());
-	    vvp_vector4_t val = stack_vec4_.back();
+	    vvp_vector4_t val = std::move(stack_vec4_.back());
 	    stack_vec4_.pop_back();
 	    return val;
       }
       inline void push_vec4(const vvp_vector4_t&val)
       {
 	    stack_vec4_.push_back(val);
+      }
+      inline void push_vec4(vvp_vector4_t&&val)
+      {
+	    stack_vec4_.push_back(std::move(val));
       }
       inline const vvp_vector4_t& peek_vec4(unsigned depth)
       {
@@ -8992,11 +8996,13 @@ bool of_STORE_STRA(vthread_t thr, vvp_code_t cp)
 bool of_STORE_VEC4(vthread_t thr, vvp_code_t cp)
 {
       vvp_net_ptr_t ptr(cp->net, 0);
-      const vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (cp->net->fil);
+      assert(cp->net->fil);
       unsigned off_index = cp->bit_idx[0];
       unsigned int wid = cp->bit_idx[1];
 
       int64_t off = off_index ? thr->words[off_index].w_int : 0;
+      const vvp_signal_value*sig = cp->net->fil->as_signal_value();
+      assert(sig);
       unsigned int sig_value_size = sig->value_size();
 
       vvp_vector4_t&val = thr->peek_vec4();

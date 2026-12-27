@@ -38,7 +38,7 @@ def run_suite(prefix, bench_dir, runs, scale_sizes):
     vvp = os.path.join(prefix, "bin", "vvp")
     lib_dir = os.path.join(prefix, "lib", "ivl")
     ivl_base = [ivl, "-B", lib_dir]
-    vvp_base = [vvp, "-M", lib_dir]
+    vvp_base = [vvp, "-M-", "-M", lib_dir]
     results = {}
 
     with tempfile.TemporaryDirectory(prefix="ivl_bench_") as tmpdir:

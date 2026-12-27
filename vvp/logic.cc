@@ -30,6 +30,7 @@
 # include  <cstdlib>
 
 vvp_fun_boolean_::vvp_fun_boolean_(unsigned wid)
+: needs_init_(true)
 {
       net_ = 0;
       for (unsigned idx = 0 ;  idx < 4 ;  idx += 1)
@@ -38,6 +39,15 @@ vvp_fun_boolean_::vvp_fun_boolean_(unsigned wid)
 
 vvp_fun_boolean_::~vvp_fun_boolean_()
 {
+}
+
+void vvp_fun_boolean_::send_if_changed_(vvp_net_t*ptr, const vvp_vector4_t&result)
+{
+      if (needs_init_ || !last_out_.eeq(result)) {
+	    needs_init_ = false;
+	    last_out_ = result;
+	    ptr->send_vec4(last_out_, 0);
+      }
 }
 
 void vvp_fun_boolean_::recv_vec4(vvp_net_ptr_t ptr, const vvp_vector4_t&bit,
@@ -100,7 +110,7 @@ void vvp_fun_and::run_run()
       if (invert_)
 	    result.invert();
 
-      ptr->send_vec4(result, 0);
+      send_if_changed_(ptr, result);
 }
 
 vvp_fun_equiv::vvp_fun_equiv()
@@ -124,7 +134,7 @@ void vvp_fun_equiv::run_run()
       vvp_bit4_t bit = ~(input_[0].value(0) ^ input_[1].value(0));
       vvp_vector4_t result (1, bit);
 
-      ptr->send_vec4(result, 0);
+      send_if_changed_(ptr, result);
 }
 
 vvp_fun_impl::vvp_fun_impl()
@@ -148,7 +158,7 @@ void vvp_fun_impl::run_run()
       vvp_bit4_t bit = ~input_[0].value(0) | input_[1].value(0);
       vvp_vector4_t result (1, bit);
 
-      ptr->send_vec4(result, 0);
+      send_if_changed_(ptr, result);
 }
 
 vvp_fun_buf_not_::vvp_fun_buf_not_(unsigned wid)
@@ -532,7 +542,7 @@ void vvp_fun_or::run_run()
       if (invert_)
 	    result.invert();
 
-      ptr->send_vec4(result, 0);
+      send_if_changed_(ptr, result);
 }
 
 vvp_fun_xor::vvp_fun_xor(unsigned wid, bool invert)
@@ -558,7 +568,7 @@ void vvp_fun_xor::run_run()
       if (invert_)
 	    result.invert();
 
-      ptr->send_vec4(result, 0);
+      send_if_changed_(ptr, result);
 }
 
 /*

@@ -543,7 +543,7 @@ static void format_vpiVectorVal(const vvp_signal_value*sig, int base, unsigned w
  */
 static int signal_get(int code, vpiHandle ref)
 {
-      struct __vpiSignal*rfp = dynamic_cast<__vpiSignal*>(ref);
+      struct __vpiSignal*rfp = static_cast<__vpiSignal*>(ref);
       assert(rfp);
 
       switch (code) {
@@ -754,7 +754,7 @@ void __vpiSignal::get_bit_value(const struct __vpiBit*bit, p_vpi_value vp)
 {
       unsigned index = bit->get_norm_index();
 
-      vvp_signal_value*vsig = dynamic_cast<vvp_signal_value*>(node->fil);
+      vvp_signal_value*vsig = node->fil->as_signal_value();
       assert(vsig);
 
       if (vp->format == vpiObjTypeVal) {
@@ -867,12 +867,12 @@ unsigned __vpiSignal::width(void) const
  */
 static void signal_get_value(vpiHandle ref, s_vpi_value*vp)
 {
-      struct __vpiSignal*rfp = dynamic_cast<__vpiSignal*>(ref);
+      struct __vpiSignal*rfp = static_cast<__vpiSignal*>(ref);
       assert(rfp);
 
       unsigned wid = rfp->width();
 
-      vvp_signal_value*vsig = dynamic_cast<vvp_signal_value*>(rfp->node->fil);
+      vvp_signal_value*vsig = rfp->node->fil->as_signal_value();
       assert(vsig);
 
       switch (vp->format) {

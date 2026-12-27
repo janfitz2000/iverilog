@@ -310,6 +310,7 @@ vvp_net_fil_t::vvp_net_fil_t()
 {
       force_link_ = 0;
       force_propagate_ = false;
+      has_force_ = false;
       count_filters += 1;
 }
 
@@ -360,6 +361,7 @@ void vvp_net_fil_t::force_mask(const vvp_vector2_t&mask)
 	    force_mask_.set_bit(idx, 1);
 	    force_propagate_ = true;
       }
+      has_force_ = !force_mask_.is_zero();
 }
 
 void vvp_net_fil_t::release_mask(const vvp_vector2_t&mask)
@@ -373,8 +375,10 @@ void vvp_net_fil_t::release_mask(const vvp_vector2_t&mask)
 		  force_mask_.set_bit(idx, 0);
       }
 
-      if (force_mask_.is_zero())
+      if (force_mask_.is_zero()) {
 	    force_mask_ = vvp_vector2_t();
+	    has_force_ = false;
+      }
 }
 
 /*
@@ -3880,9 +3884,40 @@ unsigned vvp_switch_strength_map[2][8] = {
 
 vvp_vector4_t reduce4(const vvp_vector8_t&that)
 {
-      vvp_vector4_t out (that.size());
-      for (unsigned idx = 0 ;  idx < out.size() ;  idx += 1)
-	    out.set_bit(idx, that.value(idx).value());
+      unsigned wid = that.size();
+      vvp_vector4_t out;
+      out.size_ = wid;
+
+      if (wid <= vvp_vector4_t::BITS_PER_WORD) {
+	    unsigned long abits = 0;
+	    unsigned long bbits = 0;
+	    for (unsigned idx = 0 ; idx < wid ; idx += 1) {
+		  unsigned long b = static_cast<unsigned long>(that.value(idx).value());
+		  abits |= (b & 1UL) << idx;
+		  bbits |= ((b >> 1) & 1UL) << idx;
+	    }
+	    out.abits_val_ = abits;
+	    out.bbits_val_ = bbits;
+      } else {
+	    unsigned words = vvp_vector4_t::words_for_bits_(wid);
+	    out.abits_ptr_ = new unsigned long[2 * words];
+	    out.bbits_ptr_ = out.abits_ptr_ + words;
+	    unsigned idx = 0;
+	    for (unsigned w = 0 ; w < words ; w += 1) {
+		  unsigned long abits = 0;
+		  unsigned long bbits = 0;
+		  unsigned limit = wid - idx;
+		  if (limit > vvp_vector4_t::BITS_PER_WORD)
+			limit = vvp_vector4_t::BITS_PER_WORD;
+		  for (unsigned bit = 0 ; bit < limit ; bit += 1, idx += 1) {
+			unsigned long b = static_cast<unsigned long>(that.value(idx).value());
+			abits |= (b & 1UL) << bit;
+			bbits |= ((b >> 1) & 1UL) << bit;
+		  }
+		  out.abits_ptr_[w] = abits;
+		  out.bbits_ptr_[w] = bbits;
+	    }
+      }
 
       return out;
 }

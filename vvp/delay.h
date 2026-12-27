@@ -45,6 +45,7 @@ class vvp_delay_t {
 
       vvp_time64_t get_delay(vvp_bit4_t from, vvp_bit4_t to);
       vvp_time64_t get_min_delay() const;
+      inline bool is_uniform() const { return rise_ == fall_ && rise_ == decay_; }
 
       void set_rise(vvp_time64_t val);
       void set_fall(vvp_time64_t val);
@@ -80,6 +81,9 @@ class vvp_fun_delay  : public vvp_net_fun_t, private vvp_gen_event_s {
 		  ptr_real = 0.0;
 		  next = NULL;
 	    }
+	    static void* operator new(std::size_t size);
+	    static void operator delete(void*ptr);
+	    static void* slab_pool_(void*free_ptr);
 	    void (vvp_fun_delay::*run_run_ptr)(const struct vvp_fun_delay::event_*cur);
 	    const vvp_time64_t sim_time;
 	    vvp_vector4_t ptr_vec4;

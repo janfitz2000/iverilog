@@ -980,7 +980,7 @@ void vvp_vpi_callback::clear_all_callbacks()
  * callback function. If the cb_rtn pointer is nil, then the object
  * has been marked for deletion. Free it.
  */
-void vvp_vpi_callback::run_vpi_callbacks()
+void vvp_vpi_callback::run_vpi_callbacks_slow_()
 {
       struct __vpi_array_word*array_word = array_words_;
       while (array_word) {
@@ -988,12 +988,15 @@ void vvp_vpi_callback::run_vpi_callbacks()
 	    array_word = array_word->next;
       }
 
+      if (vpi_callbacks_ == 0)
+	    return;
+
       vpip_callback_list_run running (&vpi_callbacks_);
       __vpiCallback *next = vpi_callbacks_;
       __vpiCallback *prev = 0;
 
       while (next) {
-	    value_callback*cur = dynamic_cast<value_callback*>(next);
+	    value_callback*cur = static_cast<value_callback*>(next);
 	    assert(cur);
 	    next = cur->next;
 
