@@ -1131,7 +1131,8 @@ static void emit_stmt_stask(std::ostringstream& os, const std::string& ind,
             ivl_expr_t p0 = ivl_stmt_parm(st, 0);
             if (p0 && ivl_expr_type(p0) == IVL_EX_STRING) {
                 std::string path = escape_c_string(unescape_ivl_string(ivl_expr_string(p0)).c_str());
-                os << ind << "dumper.set_dumpfile(\"" << path << "\");\n";
+                os << ind << "dumper.set_dumpfile(\"" << path << "\", \""
+                   << escape_c_string(ivl_stmt_file(st)) << "\", " << ivl_stmt_lineno(st) << "U);\n";
             }
         }
         return;
@@ -1139,38 +1140,58 @@ static void emit_stmt_stask(std::ostringstream& os, const std::string& ind,
 
     if (std::strcmp(name, "$dumpvars") == 0) {
         unsigned np = ivl_stmt_parm_count(st);
+        os << ind << "if (dumper.begin_dumpvars(sched.now, \"" << escape_c_string(ivl_stmt_file(st)) << "\", "
+           << ivl_stmt_lineno(st) << "U)) {\n";
         if (np == 0) {
-            os << ind << "dumper.register_dumpvars(0, -1);\n";
+            os << ind << "  dumper.dump_all_roots(0);\n";
         } else {
-            os << ind << "{\n";
-            os << ind << "  int _lvl = int((" << emit_expr_vec4(ir, ivl_stmt_parm(st, 0), cur_scope_id, cur_func_scope) << ").to_i64_signed());\n";
-            if (np == 1) {
-                os << ind << "  dumper.register_dumpvars(_lvl, -1);\n";
-            } else {
-                for (unsigned i = 1; i < np; ++i) {
-                    ivl_expr_t pi = ivl_stmt_parm(st, i);
-                    if (!pi) continue;
-                    if (ivl_expr_type(pi) == IVL_EX_SCOPE) {
-                        int32_t scid = ir.scope_id_of(ivl_expr_scope(pi));
-                        os << ind << "  dumper.register_dumpvars(_lvl, " << scid << ");\n";
-                    } else if (ivl_expr_type(pi) == IVL_EX_SIGNAL) {
-                        int32_t sid = ir.sig_id_of(ivl_expr_signal(pi));
-                        if (sid >= 0) {
-                            const SignalInfo& si = ir.sigs[sid];
-                            std::string sname = escape_c_string(ivl_signal_basename(si.sig));
-                            os << ind << "  for (size_t _vi = 0; _vi < dumper.vars.size(); ++_vi) {\n";
-                            os << ind << "    if (dumper.vars[_vi].scope_idx == " << si.scope_id
-                               << " && std::strcmp(dumper.vars[_vi].name, \"" << sname << "\") == 0) {\n";
-                            os << ind << "      if (dumper.var_flags[_vi] == 0) dumper.var_flags[_vi] = 1;\n";
-                            os << ind << "      dumper.initialized = true; dumper.dumpvars_pending = true;\n";
-                            os << ind << "    }\n";
-                            os << ind << "  }\n";
+            os << ind << "  auto _lv = " << emit_expr_vec4(ir, ivl_stmt_parm(st, 0), cur_scope_id, cur_func_scope) << ";\n";
+            os << ind << "  int _lvl = _lv.has_xz() ? 0 : int(_lv.to_i64_signed());\n";
+            if (np == 1) os << ind << "  dumper.dump_all_roots(_lvl);\n";
+            for (unsigned i = 1; i < np; ++i) {
+                ivl_expr_t pi = ivl_stmt_parm(st, i);
+                if (!pi) continue;
+                if (ivl_expr_type(pi) == IVL_EX_SCOPE) {
+                    os << ind << "  dumper.dump_scope(_lvl, " << ir.scope_id_of(ivl_expr_scope(pi)) << ");\n";
+                } else if (ivl_expr_parameter(pi)) {
+                    size_t item = ir.dump_sigs.size() + ir.dump_events.size();
+                    for (const auto& dp : ir.dump_params) {
+                        if (dp.second == ivl_expr_parameter(pi)) break;
+                        ++item;
+                    }
+                    os << ind << "  dumper.dump_item(_lvl, " << item << ");\n";
+                } else if (ivl_expr_type(pi) == IVL_EX_EVENT) {
+                    int32_t item = ir.dump_item_of_event(ir.event_id_of(ivl_expr_event(pi)));
+                    os << ind << "  dumper.dump_item(_lvl, " << item << ");\n";
+                } else if (ivl_expr_type(pi) == IVL_EX_SIGNAL) {
+                    int32_t sid = ir.sig_id_of(ivl_expr_signal(pi));
+                    if (ir.dump_arrays.count(sid)) {
+                        size_t arr = 0;
+                        for (int32_t a : ir.dump_arrays) {
+                            if (a == sid) break;
+                            ++arr;
                         }
+                        os << ind << "  { auto _ix = " << emit_expr_vec4(ir, ivl_expr_oper1(pi), cur_scope_id, cur_func_scope)
+                           << "; if (!_ix.has_xz()) dumper.dump_word(_lvl, " << arr << ", ivl_rt::vec4_to_index(_ix)); }\n";
+                    } else {
+                        // Signals in automatic scopes are not dumped.
+                        int32_t item = ir.dump_item_of_sig(sid);
+                        if (item >= 0) os << ind << "  dumper.dump_item(_lvl, " << item << ");\n";
                     }
                 }
             }
-            os << ind << "}\n";
         }
+        os << ind << "}\n";
+        os << ind << "if (dumper.open_failed) {\n";
+        os << ind << "  sched.exit_code = 1; sched.finish_req = true; sched.proc_abort = true;\n";
+        emit_finish_ret(os, ind + "  ", fmode);
+        os << ind << "}\n";
+        return;
+    }
+
+    if (std::strcmp(name, "$dumplimit") == 0) {
+        os << ind << "dumper.set_dumplimit((" << emit_expr_vec4(ir, ivl_stmt_parm(st, 0), cur_scope_id, cur_func_scope)
+           << ").to_i64_signed());\n";
         return;
     }
 
@@ -1986,6 +2007,11 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
         if (ev.tier0_procs.empty() && !ev.has_tier1_waiters && !ev.is_named) continue;
         out.line("void fire_ev_%d() {", ev.id);
         out.indent++;
+        int32_t dit = ir.has_dumpvars ? ir.dump_item_of_event(ev.id) : -1;
+        if (dit >= 0) {
+            out.line("if (__builtin_expect(dumper.var_flags[%d] == 1, 0)) { dumper.var_flags[%d] = 2; dumper.mark_dirty(%d); }",
+                     dit, dit, dit);
+        }
         if (!ev.tier0_procs.empty()) {
             for (int32_t pid : ev.tier0_procs) {
                 out.line("if (__builtin_expect(t0_armed[%d], 1) && !t0_q_%d) { t0_q_%d = true; sched.push_active(proc_t0_cb_%d); }",
@@ -2436,7 +2462,7 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
     out.line("sim->init_wave_meta();");
     out.line("sim->init_sim();");
     out.line("sim->sched.run(sim);");
-    out.line("sim->dumper.close();");
+    out.line("sim->dumper.close(sim->sched.now);");
     out.line("int rc = sim->sched.exit_code;");
     out.line("delete sim;");
     out.line("return rc;");

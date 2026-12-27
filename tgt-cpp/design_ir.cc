@@ -338,6 +338,20 @@ void DesignIR::collect_scope(ivl_scope_t sc, int32_t parent_id) {
         }
         sigs.push_back(sinfo);
         sig_map[sig] = sig_id;
+        if (!sinfo.is_local && !sinfo.is_array && !sinfo.is_auto && sinfo.nex_id >= 0) {
+            dump_sigs.push_back(sig_id);
+        }
+    }
+
+    unsigned nparams = ivl_scope_params(sc);
+    for (unsigned i = 0; i < nparams; ++i) {
+        ivl_parameter_t par = ivl_scope_param(sc, i);
+        ivl_expr_t ex = ivl_parameter_expr(par);
+        if (!ex || ivl_parameter_is_type(par) || ivl_parameter_is_specparam(par)) continue;
+        ivl_expr_type_t et = ivl_expr_type(ex);
+        if (et == IVL_EX_NUMBER || et == IVL_EX_STRING || et == IVL_EX_REALNUM) {
+            dump_params.emplace_back(sid, par);
+        }
     }
 
     // Logic gates
@@ -487,6 +501,12 @@ void DesignIR::collect_scope(ivl_scope_t sc, int32_t parent_id) {
         for (unsigned k = 0; k < ivl_event_nneg(ev); ++k) ei.neg_nex.push_back(get_or_add_nex(ivl_event_neg(ev, k)));
         for (unsigned k = 0; k < ivl_event_nedg(ev); ++k) ei.edg_nex.push_back(get_or_add_nex(ivl_event_edg(ev, k)));
         ei.is_named = ei.any_nex.empty() && ei.pos_nex.empty() && ei.neg_nex.empty() && ei.edg_nex.empty();
+        {
+            const char* bn = ivl_event_basename(ev);
+            if (ei.is_named && !scopes[sid].is_auto && bn && std::strncmp(bn, "_ivl", 4) != 0) {
+                dump_events.push_back(eid);
+            }
+        }
         events.push_back(std::move(ei));
         event_map[ev] = eid;
     }
@@ -497,6 +517,20 @@ void DesignIR::collect_scope(ivl_scope_t sc, int32_t parent_id) {
         collect_scope(ivl_scope_child(sc, i), sid);
         if (errors > 0) return;
     }
+}
+
+int32_t DesignIR::dump_item_of_sig(int32_t sig_id) const {
+    for (size_t i = 0; i < dump_sigs.size(); ++i) {
+        if (dump_sigs[i] == sig_id) return int32_t(i);
+    }
+    return -1;
+}
+
+int32_t DesignIR::dump_item_of_event(int32_t event_id) const {
+    for (size_t i = 0; i < dump_events.size(); ++i) {
+        if (dump_events[i] == event_id) return int32_t(dump_sigs.size() + i);
+    }
+    return -1;
 }
 
 void DesignIR::prescan_expr(ivl_expr_t ex) {
@@ -695,6 +729,8 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
                     has_monitor = true;
                     allowed = true;
                     is_fmt_task = (std::strcmp(name, "$monitoron") != 0 && std::strcmp(name, "$monitoroff") != 0);
+                } else if (std::strcmp(name, "$dumplimit") == 0) {
+                    allowed = (ivl_stmt_parm_count(st) == 1 && ivl_stmt_parm(st, 0));
                 } else if (std::strcmp(name, "$dumpfile") == 0) {
                     if (ivl_stmt_parm_count(st) == 1 && ivl_stmt_parm(st, 0) &&
                         ivl_expr_type(ivl_stmt_parm(st, 0)) == IVL_EX_STRING) {
@@ -703,19 +739,38 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
                     }
                 } else if (std::strcmp(name, "$dumpvars") == 0) {
                     bool ok = true;
-                    for (unsigned i = 1; i < ivl_stmt_parm_count(st); ++i) {
+                    for (unsigned i = 1; i < ivl_stmt_parm_count(st) && ok; ++i) {
                         ivl_expr_t pi = ivl_stmt_parm(st, i);
-                        if (pi && ivl_expr_type(pi) == IVL_EX_SCOPE) {
+                        if (!pi) continue;
+                        if (ivl_expr_type(pi) == IVL_EX_SCOPE) {
                             ivl_scope_t psc = ivl_expr_scope(pi);
-                            if (psc && ivl_scope_type(psc) == IVL_SCT_PACKAGE) {
-                                ok = false;
-                                break;
+                            ok = !(psc && ivl_scope_type(psc) == IVL_SCT_PACKAGE);
+                        } else if (ivl_expr_parameter(pi)) {
+                            ok = false;
+                            for (const auto& dp : dump_params) {
+                                if (dp.second == ivl_expr_parameter(pi)) ok = true;
                             }
+                            if (ok) dump_param_args.emplace_back(ivl_stmt_file(st), ivl_stmt_lineno(st));
+                        } else if (ivl_expr_type(pi) == IVL_EX_EVENT) {
+                            ok = dump_item_of_event(event_id_of(ivl_expr_event(pi))) >= 0;
+                        } else if (ivl_expr_type(pi) == IVL_EX_SIGNAL) {
+                            int32_t sid = sig_id_of(ivl_expr_signal(pi));
+                            if (sid < 0) ok = false;
+                            else if (sigs[sid].is_array) {
+                                ok = (ivl_signal_dimensions(sigs[sid].sig) == 1 && ivl_expr_oper1(pi));
+                                if (ok && !sigs[sid].is_auto) dump_arrays.insert(sid);
+                            }
+                        } else {
+                            ok = false;
                         }
                     }
                     if (ok) {
                         has_dumpvars = true;
                         allowed = true;
+                    } else {
+                        sorry_msg(*this, ivl_stmt_file(st), ivl_stmt_lineno(st),
+                                  "this $dumpvars argument is not supported in tgt-cpp yet");
+                        return;
                     }
                 }
             }
@@ -727,6 +782,9 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
             unsigned nparms = ivl_stmt_parm_count(st);
             for (unsigned i = 0; i < nparms; ++i) {
                 ivl_expr_t pi = ivl_stmt_parm(st, i);
+                // Events and parameters named in $dumpvars are not evaluated.
+                if (pi && name && std::strcmp(name, "$dumpvars") == 0 &&
+                    (ivl_expr_type(pi) == IVL_EX_EVENT || ivl_expr_parameter(pi))) continue;
                 prescan_expr(pi);
                 if (is_fmt_task && !has_v && pi && ivl_expr_type(pi) == IVL_EX_STRING) {
                     if (fmt_string_has_v(unescape_ivl_string(ivl_expr_string(pi)))) {
@@ -850,10 +908,8 @@ void DesignIR::rebuild_nexus_metadata() {
 
     // Remap all nexus IDs to canonical IDs
     for (auto& s : sigs) {
-        bool dumpable = has_dumpvars && !s.is_local && !s.is_array && !s.is_auto &&
-                        !scopes[s.scope_id].is_auto &&
-                        ivl_scope_type(scopes[s.scope_id].scope) != IVL_SCT_FUNCTION &&
-                        ivl_scope_type(scopes[s.scope_id].scope) != IVL_SCT_TASK;
+        bool dumpable = has_dumpvars && !s.is_local && !s.is_array && !s.is_auto;
+        bool dump_word = dump_arrays.count(s.id) > 0;
         if (s.nex_id >= 0) {
             s.nex_id = find_canon_nex(s.nex_id);
             NexInfo& nx = nexuses[s.nex_id];
@@ -868,6 +924,7 @@ void DesignIR::rebuild_nexus_metadata() {
                 wn = find_canon_nex(wn);
                 NexInfo& nx = nexuses[wn];
                 nx.sig_ids.push_back(s.id);
+                if (dump_word) nx.read_in_proc = true;
                 if (s.read_in_proc) nx.read_in_proc = true;
                 if (s.used_in_fmt_v) nx.used_in_fmt_v = true;
             }

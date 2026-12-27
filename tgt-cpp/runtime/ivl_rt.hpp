@@ -8,7 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct fstWriterContext;
@@ -1949,40 +1951,66 @@ enum class DumpFormat : uint8_t {
 struct DumpScopeMeta {
     const char* name;
     int32_t parent; // -1 for root
-    uint8_t kind;   // 0=module, 1=task, 2=function, 3=begin, 4=fork
+    uint8_t kind;   // 0=module, 1=task, 2=function, 3=begin, 4=fork, 5=generate, 6=package
+    const char* defname; // module definition name (FST), else nullptr
 };
 
 struct WaveDumper;
+using DumpEmitFn = void (*)(void* sim, WaveDumper& d, uint32_t item);
 
-struct DumpVarMeta {
+// A dumpable object. Items are grouped as vpi_iterate() visits them in upstream:
+// 0=event, 1=net, 2=parameter, 3=reg, 4=integer/real variable.
+struct DumpItem {
     const char* name;
     int32_t scope_idx;
+    uint8_t group;
+    uint8_t kind; // 0=wire, 1=reg, 2=integer, 3=real, 4=event, 5=parameter
     uint32_t width;
+    bool has_range;
     int32_t msb;
     int32_t lsb;
-    uint8_t kind; // 0=wire, 1=reg, 2=integer, 3=real, 4=event
-    void (*emit_fn)(void* sim, WaveDumper& d, uint32_t var_idx);
-    int32_t alias_of = -1;
+    int32_t nex; // alias key, -1 if the item cannot be shared
+    DumpEmitFn emit_fn;
+    uint32_t word = 0; // array word index (dynamically added items only)
+};
+
+// Unpacked array; words are only dumped when named in $dumpvars.
+struct DumpArray {
+    const char* name;
+    int32_t scope_idx;
+    int32_t base;
+    uint32_t count;
+    uint32_t width;
+    bool has_range;
+    int32_t msb;
+    int32_t lsb;
+    bool is_real;
+    bool is_var; // reg array (as opposed to net array)
+    const int32_t* word_nex;
+    DumpEmitFn emit_fn;
 };
 
 struct WaveDumper {
     DumpFormat format = DumpFormat::VCD;
     std::string file_path;
-    std::string default_dump_path;
+    std::string default_dump_path = "dump";
     int time_precision = -9;
-    bool initialized = false;
-    bool header_emitted = false;
+    int status = 0; // 0=no $dumpvars yet, 1=declaring, 2=$enddefinitions done
+    bool opened = false;
+    bool open_failed = false; // upstream stops the simulation
     bool dump_off = false;
-    bool dumpvars_pending = false;
-    uint64_t last_time = ~0ULL;
+    bool dump_full = false;
+    bool no_date = false;
+    int64_t dump_limit = 0;
+    uint64_t dumpvars_time = 0;
+    uint64_t last_time = 0;
+    uint64_t cur_time = 0;
 
     std::vector<DumpScopeMeta> scopes;
-    std::vector<DumpVarMeta> vars;
-    std::vector<uint8_t> var_flags; // 0=not dumped, 1=dumped clean, 2=dumped dirty
-    std::vector<uint8_t> var_in_header;
+    std::vector<DumpItem> items; // static items first, then array words
+    std::vector<DumpArray> arrays;
+    std::vector<uint8_t> var_flags; // 0=not tracked, 1=tracked clean, 2=tracked dirty
     std::vector<uint32_t> dirty_list;
-    std::vector<std::string> vcd_ids;
-    std::vector<uint32_t> fst_handles;
 
     // Buffered VCD output
     FILE* vcd_fp = nullptr;
@@ -1997,30 +2025,39 @@ struct WaveDumper {
     std::vector<std::string> plusargs;
 
     void parse_args(int argc, char** argv);
-    void set_dumpfile(const char* path);
-    void register_dumpvars(int level, int32_t root_scope);
+    void set_dumpfile(const char* path, const char* file, unsigned line);
+    // $dumpvars: begin, then any number of dump_*() calls, one per argument
+    bool begin_dumpvars(uint64_t now, const char* file, unsigned line);
+    void dump_all_roots(int level);
+    void dump_scope(int level, int32_t scope);
+    void dump_item(int level, uint32_t item);
+    void dump_word(int level, uint32_t array, uint64_t word);
+    void set_dumplimit(int64_t limit);
     void set_dumpoff(void* sim, uint64_t now);
     void set_dumpon(void* sim, uint64_t now);
     void dumpall(void* sim, uint64_t now);
     void dumpflush();
-    void close();
+    void close(uint64_t now);
 
-    inline void mark_dirty(uint32_t vid) {
-        dirty_list.push_back(vid);
+    inline void mark_dirty(uint32_t item) {
+        if (dump_off || dump_full) return;
+        if (dump_limit > 0 && dirty_list.empty() && limit_reached()) return;
+        dirty_list.push_back(item);
     }
 
     void flush_rosync(void* sim, uint64_t now);
 
     // Value emission helpers called by generated emit_fn thunks
-    void emit_vec4_words(uint32_t vid, uint32_t width, const uint64_t* a, const uint64_t* b);
-    void emit_real(uint32_t vid, double val);
+    void emit_vec4_words(uint32_t item, uint32_t width, const uint64_t* a, const uint64_t* b);
+    void emit_real(uint32_t item, double val);
+    void emit_event(uint32_t item);
 
     template <unsigned W>
-    inline void emit_vec4(uint32_t vid, const Vec4<W>& v) {
+    inline void emit_vec4(uint32_t item, const Vec4<W>& v) {
         if constexpr (W <= 64) {
-            emit_vec4_words(vid, W, &v.a, &v.b);
+            emit_vec4_words(item, W, &v.a, &v.b);
         } else {
-            emit_vec4_words(vid, W, v.a, v.b);
+            emit_vec4_words(item, W, v.a, v.b);
         }
     }
 
@@ -2028,13 +2065,41 @@ struct WaveDumper {
     bool test_plusargs(const char* prefix) const;
 
 private:
-    void open_and_write_header(void* sim, uint64_t now);
-    void emit_scope_tree_vcd(int32_t sidx);
-    void emit_scope_tree_fst(int32_t sidx, std::vector<uint32_t>& group_fst_handle);
+    std::vector<std::string> vcd_ids;   // per item
+    std::vector<uint32_t> fst_handles;  // per item
+    std::vector<uint32_t> tracked;      // items with their own identifier, declaration order
+    std::vector<uint32_t> consts;       // parameters, declaration order
+    std::vector<uint32_t> polled;       // tracked array words (no setter to mark them)
+    std::vector<std::string> polled_last;
+    std::vector<uint8_t> scope_seen;    // $dumpvars scope already scanned
+    // (scope, name) of items named directly in $dumpvars; upstream dedupes by name
+    std::set<std::pair<int32_t, std::string>> listed;
+    std::vector<int32_t> nex_owner;     // alias key -> first declared item
+    std::vector<uint32_t> word_items;   // dynamically added array word items
+    std::vector<uint32_t> word_arrays;  // owning array of each word item
+    std::vector<std::string> word_names;
+    uint32_t id_seq = 0;
+
+    void open_file();
+    void grow_item_state();
+    bool limit_reached();
+    void stamp();
+    void emit_item(void* sim, uint32_t item);
+    void emit_tracked(void* sim);
+    bool poll_changed(uint32_t item, const char* text);
+    void set_scope(int32_t sidx);
+    void up_scope();
+    int draw_scope(int32_t sidx);
+    void declare(uint32_t item);
+    void scan_scope(uint32_t depth, int32_t sidx);
+    bool is_listed(uint32_t item) const;
+    bool listed_item_ok(uint32_t item, int32_t check_scope);
+    std::string full_name(int32_t sidx) const;
     void vcd_write(const char* data, size_t len);
     void vcd_putc(char c);
     void vcd_puts(const char* s);
     void vcd_flush_buf();
+    void vcd_time(uint64_t t);
 };
 
 // ---------------------------------------------------------------------------
