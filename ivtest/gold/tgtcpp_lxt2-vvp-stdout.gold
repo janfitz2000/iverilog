@@ -1,0 +1,6 @@
+LXT2 info: dumpfile work/tgtcpp_lxt2.lx2 opened for output.
+LXT2 warning: dumping array word top.mem[1] will conflict with an escaped identifier.
+LXT2 warning: $dumpvars: Unsupported parameter type (vpiNamedEvent).
+LXT2 warning: ./ivltests/tgtcpp_lxt2.v:18: $dumpfile called after $dumpvars started,
+                                           using existing file (work/tgtcpp_lxt2.lx2).
+PASSED

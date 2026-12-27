@@ -8,8 +8,8 @@ signed or unsigned), nested expressions, continuous assigns, always @* blocks
 and clocked non-blocking assignments. It compares stdout only.
 
 "template" is one fixed testbench in which only literals and a few widths vary.
-It compares stdout, the VCD value trace and (if fst2vcd is on PATH) the FST
-value trace, and exercises:
+It compares stdout, the VCD value trace and, if fst2vcd / lxt2vcd are on PATH,
+the FST and LXT2 value traces, and exercises:
 - Stratified event regions (=, #0, <=, $strobe, $display)
 - 4-state 0/1/X/Z arithmetic (+, -, *), bitwise, shifts, ? : X-select blend, ===/!==, casez/casex
 - Multi-driver tri/wand/wor nets with strong/pull/weak strengths and bufif1
@@ -20,7 +20,7 @@ value trace, and exercises:
 - Part-select continuous assign with mixed drive strengths and #(rise, fall, decay)
 - %t with $realtime and $timeformat(-9, 2, " ns", 12)
 - Early $finish(0) followed by $display("SHOULD_NOT_RUN") and recursive function automatic
-- VCD ($dumpvars) canonical value-trace equivalence and FST (-fst) equivalence
+- VCD ($dumpvars) canonical value-trace, FST (-fst) and LXT2 (-lxt2) equivalence
 
 The reproducer directory of a failing seed is kept and its path is printed.
 """
@@ -517,7 +517,7 @@ def canonicalize_vcd(path):
 def filter_stdout(text):
     return "\n".join(
         line for line in text.splitlines()
-        if not line.startswith(("VCD info:", "FST info:"))
+        if not line.startswith(("VCD info:", "FST info:", "LXT2 info:"))
     ) + "\n"
 
 
@@ -549,9 +549,10 @@ def run_sim(prefix, src_path, outdir, name, mode="vvp", candidate_cxx=None, sim_
 
 
 def run_one(prefix, src_path, vcd_path, fst_path, tmpdir, mode="vvp", candidate_cxx=None):
-    """Run a template testbench with VCD and FST dumping.
+    """Run a template testbench with VCD, FST and LXT2 dumping.
 
-    Returns (stdout, VCD trace, FST trace); the FST trace is None without fst2vcd.
+    Returns (stdout, VCD trace, FST trace, LXT2 trace); the FST and LXT2 traces
+    are None without fst2vcd and lxt2vcd respectively.
     """
     out_vcd = run_sim(prefix, src_path, tmpdir, "sim_vcd", mode, candidate_cxx)
     vcd_events = canonicalize_vcd(vcd_path)
@@ -574,7 +575,24 @@ def run_one(prefix, src_path, vcd_path, fst_path, tmpdir, mode="vvp", candidate_
         if not fst_events:
             raise RuntimeError(f"fst2vcd produced no value changes from {fst_path}")
 
-    return out_vcd, vcd_events, fst_events
+    lxt2_events = None
+    lxt2vcd = shutil.which("lxt2vcd")
+    if lxt2vcd:
+        lx2_path = os.path.splitext(vcd_path)[0] + ".lx2"
+        src_lx2 = src_path + ".lx2.v"
+        with open(src_path, "r") as fin, open(src_lx2, "w") as fout:
+            fout.write(fin.read().replace(vcd_path, lx2_path))
+        out_lx2 = run_sim(prefix, src_lx2, tmpdir, "sim_lx2", mode, candidate_cxx, ["-lxt2"])
+        if out_lx2 != out_vcd:
+            raise RuntimeError(f"LXT2 stdout differed from VCD stdout under {prefix} (mode={mode})")
+        converted = lx2_path + ".vcd"
+        with open(converted, "w") as f:
+            f.write(_run([lxt2vcd, lx2_path], tmpdir, SIM_TIMEOUT).stdout)
+        lxt2_events = canonicalize_vcd(converted)
+        if not lxt2_events:
+            raise RuntimeError(f"lxt2vcd produced no value changes from {lx2_path}")
+
+    return out_vcd, vcd_events, fst_events, lxt2_events
 
 
 def _first_line_diff(base, cand):
@@ -609,9 +627,9 @@ def check_template(seed, tmpdir, args):
         paths[side] = (d, src, vcd, os.path.join(d, "out.fst"))
 
     d, src, vcd, fst = paths["base"]
-    b_out, b_vcd, b_fst = run_one(args.baseline, src, vcd, fst, d, mode="vvp")
+    b_out, b_vcd, b_fst, b_lx2 = run_one(args.baseline, src, vcd, fst, d, mode="vvp")
     d, src, vcd, fst = paths["cand"]
-    c_out, c_vcd, c_fst = run_one(
+    c_out, c_vcd, c_fst, c_lx2 = run_one(
         args.candidate, src, vcd, fst, d,
         mode=args.candidate_mode, candidate_cxx=args.candidate_cxx,
     )
@@ -620,6 +638,8 @@ def check_template(seed, tmpdir, args):
     _compare_trace("VCD", b_vcd, c_vcd)
     if b_fst is not None:
         _compare_trace("FST", b_fst, c_fst)
+    if b_lx2 is not None:
+        _compare_trace("LXT2", b_lx2, c_lx2)
     return "pass"
 
 
@@ -697,6 +717,8 @@ def main():
             compared = "stdout + canonical VCD + FST"
         else:
             compared = "stdout + canonical VCD; FST content NOT compared (fst2vcd not found)"
+        if mode == "template":
+            compared += " + LXT2" if shutil.which("lxt2vcd") else "; LXT2 NOT compared (lxt2vcd not found)"
         ran = counts["pass"] + counts["fail"]
         ok = counts["fail"] == 0 and counts["pass"] > 0
         failed = failed or not ok

@@ -1946,3 +1946,5 @@ tgtcpp_strength_assign		vvp_tests/tgtcpp_strength_assign.json
 tgtcpp_strength_force		vvp_tests/tgtcpp_strength_force.json
 tgtcpp_strength_wired		vvp_tests/tgtcpp_strength_wired.json
 tgtcpp_strength_highz		vvp_tests/tgtcpp_strength_highz.json
+tgtcpp_lxt		vvp_tests/tgtcpp_lxt.json
+tgtcpp_lxt2		vvp_tests/tgtcpp_lxt2.json

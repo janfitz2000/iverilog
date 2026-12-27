@@ -96,6 +96,8 @@ extern "C" DLLEXPORT int target_design(ivl_design_t des) {
 
     const char* have_zlib_c = ivl_design_flag(des, "IVL_CPP_HAVE_ZLIB");
     bool have_zlib = (have_zlib_c && std::strcmp(have_zlib_c, "yes") == 0);
+    const char* have_bz2_c = ivl_design_flag(des, "IVL_CPP_HAVE_BZ2");
+    bool have_bz2 = (have_bz2_c && std::strcmp(have_bz2_c, "yes") == 0);
 
     // 1. Build DesignIR & ConeOpt
     tgt_cpp::DesignIR ir;
@@ -143,6 +145,7 @@ extern "C" DLLEXPORT int target_design(ivl_design_t des) {
         cmd.push_back("-Wno-unused-variable");
         cmd.push_back("-Wno-unused-label");
         cmd.push_back("-I" + rtdir + "/cpp_rt");
+        cmd.push_back("-DIVL_RT_FTLC=1"); // no LXT/LXT2: they need -lz / -lbz2
 
         std::string fst_c = rtdir + "/cpp_rt/fst/fstapi.c";
         bool use_fst = ir.has_dumpvars && (access(fst_c.c_str(), R_OK) == 0);
@@ -186,6 +189,8 @@ extern "C" DLLEXPORT int target_design(ivl_design_t des) {
         cmd.push_back(out_path);
         cmd.push_back(rtdir + "/libivl_rt.a");
         if (have_zlib) {
+            // libivl_rt.a holds the LXT writer only when both are available
+            if (have_bz2) cmd.push_back("-lbz2");
             cmd.push_back("-lz");
         }
         cmd.push_back("-lpthread");
