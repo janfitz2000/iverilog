@@ -263,8 +263,11 @@ void ConeOpt::build(DesignIR& ir) {
             for (size_t d = 0; d < nx.drivers.size(); ++d) {
                 const DriverRef& dr = nx.drivers[d];
                 if (dr.kind == DriverKind::LOGIC) {
-                    fg1_init_drv_s8.push_back(rdesc.is_wired ? B4_Z : 0x00);
                     const LogicInfo& l = ir.logics[dr.obj_id];
+                    // A delayed gate drives x until its first value matures.
+                    uint8_t init_x = rdesc.is_wired ? B4_X : make_s8(B4_X, 6, 6);
+                    uint8_t init_z = rdesc.is_wired ? B4_Z : 0x00;
+                    fg1_init_drv_s8.push_back(l.delay.has_delay ? init_x : init_z);
                     logic_in_fg1[l.id] = true;
                     uint8_t op = 0;
                     logic_fg1_op(ivl_logic_type(l.log), op);
@@ -338,7 +341,9 @@ void ConeOpt::build(DesignIR& ir) {
     for (size_t w = 0; w < n_fg1_wires; ++w) {
         const NexInfo& nx = ir.nexuses[fg1_wire_nex[w]];
         if (nx.fg1_driven) {
-            fg1_init_b1[w] = (nx.is_strength_aware || nex_resolv_in_fg1[nx.id]) ? B4_Z : B4_X;
+            bool delayed = nx.drivers.size() == 1 && nx.drivers[0].kind == DriverKind::LOGIC &&
+                           ir.logics[nx.drivers[0].obj_id].delay.has_delay;
+            fg1_init_b1[w] = ((nx.is_strength_aware && !delayed) || nex_resolv_in_fg1[nx.id]) ? B4_Z : B4_X;
         } else {
             fg1_init_b1[w] = B4_X;
         }

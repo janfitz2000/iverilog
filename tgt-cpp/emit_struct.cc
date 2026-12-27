@@ -601,6 +601,18 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
     }
 
     // 3. Canonical nexus storage & multi-driver slots & force/cassign fields
+    // As in vvp, a delayed driver drives x until its first value matures.
+    auto is_delayed = [&](const DriverRef& dr) {
+        switch (dr.kind) {
+            case DriverKind::LOGIC: return ir.logics[dr.obj_id].delay.has_delay;
+            case DriverKind::LPM:   return ir.lpms[dr.obj_id].delay.has_delay;
+            case DriverKind::CONST: return ir.consts[dr.obj_id].delay.has_delay;
+            default:                return false;
+        }
+    };
+    auto delayed_x8 = [](unsigned w) {
+        return "ivl_rt::Vec8<" + std::to_string(w) + ">::from_vec4(" + vec4_type(w) + "::all_x(), 6, 6)";
+    };
     size_t live_nex_count = 0;
     for (const auto& nx : ir.nexuses) {
         if (nx.canon_id != nx.id || nx.is_const || nx.is_dead || nx.is_inlined || nx.fg1_internal) continue;
@@ -622,9 +634,13 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                         (nx.drivers[0].kind == DriverKind::CONST && ir.consts[nx.drivers[0].obj_id].delay.has_delay))) {
                 init_fn = "all_x";
             }
+            const DriverRef* dly = (nx.drivers.size() == 1 && is_delayed(nx.drivers[0])) ? &nx.drivers[0] : nullptr;
+            if (dly && nx.vtype != IVL_VT_BOOL) init_fn = "all_x";
             out.line("%s n%d = %s::%s();", vt.c_str(), nx.id, vt.c_str(), init_fn);
             if (nx.store_vec8) {
-                out.line("ivl_rt::Vec8<%u> s8_%d = ivl_rt::Vec8<%u>::all_z();", nx.width, nx.id, nx.width);
+                std::string s8_init = dly ? delayed_x8(nx.width)
+                                          : "ivl_rt::Vec8<" + std::to_string(nx.width) + ">::all_z()";
+                out.line("ivl_rt::Vec8<%u> s8_%d = %s;", nx.width, nx.id, s8_init.c_str());
             }
             if (nx.is_forced) {
                 unsigned nw = (nx.width + 63) / 64;
@@ -648,8 +664,12 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
         if (needs_resolv && nx.vtype != IVL_VT_REAL) {
             bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
             for (size_t d = 0; d < nx.drivers.size(); ++d) {
+                bool dly_d = is_delayed(nx.drivers[d]);
                 if (is_wired) {
-                    out.line("%s drv_%d_%zu = %s::all_z();", vec4_type(nx.width).c_str(), nx.id, d, vec4_type(nx.width).c_str());
+                    out.line("%s drv_%d_%zu = %s::%s();", vec4_type(nx.width).c_str(), nx.id, d, vec4_type(nx.width).c_str(),
+                             dly_d ? "all_x" : "all_z");
+                } else if (dly_d) {
+                    out.line("ivl_rt::Vec8<%u> drv_%d_%zu = %s;", nx.width, nx.id, d, delayed_x8(nx.width).c_str());
                 } else {
                     out.line("ivl_rt::Vec8<%u> drv_%d_%zu = ivl_rt::Vec8<%u>::all_z();", nx.width, nx.id, d, nx.width);
                 }
