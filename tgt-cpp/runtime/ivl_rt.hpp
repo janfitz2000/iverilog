@@ -1284,6 +1284,34 @@ static inline constexpr uint8_t bufif_scalar8(uint8_t d_bit4, uint8_t en_bit4,
     return make_scalar8(BIT4_X, str0, str1);
 }
 
+// wor/wand of unequal strengths (IEEE 1364-2005 7.10.4): each pair of possible
+// signed levels keeps the stronger one, and wired logic only breaks a tie.
+static inline uint8_t resolve_wired_scalar8(uint8_t a, uint8_t b, bool is_and) noexcept {
+    if ((a & 0x77) == 0) return b;
+    if ((b & 0x77) == 0) return a;
+    auto range = [](uint8_t v, int& lo, int& hi) {
+        int l0 = (v & 0x08) ? (v & 7) : -(v & 7);
+        int l1 = (v & 0x80) ? ((v >> 4) & 7) : -((v >> 4) & 7);
+        lo = l0 < l1 ? l0 : l1;
+        hi = l0 < l1 ? l1 : l0;
+    };
+    int alo, ahi, blo, bhi, lo = 7, hi = -7;
+    range(a, alo, ahi);
+    range(b, blo, bhi);
+    for (int p = alo; p <= ahi; ++p) {
+        for (int q = blo; q <= bhi; ++q) {
+            int ap = p < 0 ? -p : p, aq = q < 0 ? -q : q;
+            int r = ap > aq ? p : aq > ap ? q : p == q ? p : is_and ? -ap : ap;
+            if (r < lo) lo = r;
+            if (r > hi) hi = r;
+        }
+    }
+    if (lo == 0 && hi == 0) return 0x00;
+    if (hi < 0) return uint8_t((-lo) | ((-hi) << 4));
+    if (lo > 0) return uint8_t(0x88 | lo | (hi << 4));
+    return uint8_t(0x80 | (-lo) | (hi << 4));
+}
+
 template <unsigned W>
 struct Vec8 {
     uint8_t s[W];
@@ -1315,6 +1343,16 @@ struct Vec8 {
     Vec8 resolve(const Vec8& o) const noexcept {
         Vec8 r{};
         for (unsigned i = 0; i < W; ++i) r.s[i] = resolve_scalar8(s[i], o.s[i]);
+        return r;
+    }
+    Vec8 resolve_wand(const Vec8& o) const noexcept {
+        Vec8 r{};
+        for (unsigned i = 0; i < W; ++i) r.s[i] = resolve_wired_scalar8(s[i], o.s[i], true);
+        return r;
+    }
+    Vec8 resolve_wor(const Vec8& o) const noexcept {
+        Vec8 r{};
+        for (unsigned i = 0; i < W; ++i) r.s[i] = resolve_wired_scalar8(s[i], o.s[i], false);
         return r;
     }
     Vec8 apply_hiz_default(uint8_t hiz_s) const noexcept {
@@ -1887,7 +1925,7 @@ struct Resolv1Desc {
     uint32_t drv_off;      // offset into drv_s8[]
     uint16_t drv_cnt;      // total driver slots for this wire
     uint8_t hiz_default;   // 0x00 for TRI, make_scalar8(BIT4_0,5,5) for TRI0, make_scalar8(BIT4_1,5,5) for TRI1
-    uint8_t is_wired;      // 0=strength(scalar8), 1=WAND(bit4), 2=WOR(bit4)
+    uint8_t is_wired;      // 0=strength(scalar8), 1=WAND(bit4), 2=WOR(bit4), 3=WAND(scalar8), 4=WOR(scalar8)
 };
 
 struct Gate1State {

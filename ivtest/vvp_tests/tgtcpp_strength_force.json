@@ -1,0 +1,5 @@
+{
+    "type"   : "normal",
+    "source" : "tgtcpp_strength_force.v",
+    "gold"   : "tgtcpp_strength_force"
+}

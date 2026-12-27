@@ -117,6 +117,11 @@ struct NexInfo {
     std::vector<DriverRef> drivers;
     std::vector<int32_t> sig_ids; // all signals attached to this canonical nexus
     std::vector<int32_t> dump_var_ids;
+    bool wired_s8 = false; // wor/wand that needs strength resolution
+    // wor/wand resolved on plain 4-state values
+    bool wired4() const {
+        return (stype == IVL_SIT_TRIAND || stype == IVL_SIT_TRIOR) && !wired_s8;
+    }
 };
 
 struct LogicInfo {
@@ -248,6 +253,7 @@ private:
     void check_array_assign(ivl_statement_t st);
     void prescan_stmt(ivl_statement_t st, int32_t scope_id);
     void prescan_expr(ivl_expr_t ex);
+    std::vector<bool> weak_nets() const;
     void rebuild_nexus_metadata();
     void resolve_nexuses();
     void collect_monitor_watches();

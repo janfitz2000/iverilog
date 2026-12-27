@@ -106,8 +106,7 @@ static std::string emit_nex_vec8_expr(const DesignIR& ir, const ConeOpt& opt,
 static std::string emit_logic_vec8_expr(const DesignIR& ir, const ConeOpt& opt, const LogicInfo& l) {
     ivl_logic_t lt = ivl_logic_type(l.log);
     unsigned w = ir.nexuses[l.out_nex].width;
-    if ((lt == IVL_LO_BUFT || (lt == IVL_LO_BUFZ && l.str0 == IVL_DR_STRONG && l.str1 == IVL_DR_STRONG)) &&
-        !l.in_nex.empty() && l.in_nex[0] >= 0 && ir.nexuses[l.in_nex[0]].store_vec8) {
+    if (lt == IVL_LO_BUFT && !l.in_nex.empty() && l.in_nex[0] >= 0 && ir.nexuses[l.in_nex[0]].store_vec8) {
         return emit_nex_vec8_expr(ir, opt, l.in_nex[0], l.str0, l.str1);
     }
     auto in = [&](size_t idx) -> std::string {
@@ -470,22 +469,8 @@ static std::string emit_lpm_vec8_expr(const DesignIR& ir, const ConeOpt& opt, co
                struct_nex_read(ir, opt, lp.in_nex[0]) + ", " + std::to_string(lp.str0) + ", " +
                std::to_string(lp.str1) + "))";
     }
-    if (lt == IVL_LPM_PART_VP && lp.in_nex.size() == 1 && lp.in_nex[0] >= 0 &&
-        ir.nexuses[lp.in_nex[0]].store_vec8 && lp.str0 == IVL_DR_STRONG && lp.str1 == IVL_DR_STRONG) {
-        unsigned base = lp.has_custom_base ? lp.part_base : ivl_lpm_base(lp.lpm);
-        unsigned pw = ivl_lpm_width(lp.lpm);
-        return "ivl_rt::vec8_slice<" + std::to_string(base) + ", " + std::to_string(pw) + ", " +
-               std::to_string(ir.nexuses[lp.in_nex[0]].width) + ">(s8_" + std::to_string(lp.in_nex[0]) + ")";
-    }
-    if (lt == IVL_LPM_CONCATZ ||
-        (lt == IVL_LPM_CONCAT && lp.str0 == IVL_DR_STRONG && lp.str1 == IVL_DR_STRONG)) {
-        bool any_v8 = (lt == IVL_LPM_CONCATZ);
-        if (!any_v8) {
-            for (int32_t inx : lp.in_nex) {
-                if (inx >= 0 && ir.nexuses[inx].store_vec8) { any_v8 = true; break; }
-            }
-        }
-        if (any_v8 && !lp.in_nex.empty()) {
+    if (lt == IVL_LPM_CONCATZ) {
+        if (!lp.in_nex.empty()) {
             std::string acc = emit_nex_vec8_expr(ir, opt, lp.in_nex[0], lp.str0, lp.str1);
             for (size_t i = 1; i < lp.in_nex.size(); ++i) {
                 acc = "ivl_rt::vec8_concat(" + emit_nex_vec8_expr(ir, opt, lp.in_nex[i], lp.str0, lp.str1) + ", " + acc + ")";
@@ -795,6 +780,9 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                 std::string s8_init = dly ? delayed_x8(nx.width)
                                           : "ivl_rt::Vec8<" + std::to_string(nx.width) + ">::all_z()";
                 out.line("ivl_rt::Vec8<%u> s8_%d = %s;", nx.width, nx.id, s8_init.c_str());
+                if (nx.is_forced) {
+                    out.line("ivl_rt::Vec8<%u> us8_%d = %s;", nx.width, nx.id, s8_init.c_str());
+                }
             }
             if (nx.is_forced) {
                 unsigned nw = (nx.width + 63) / 64;
@@ -816,7 +804,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                             ((nx.drivers.size() > 1) ||
                              (nx.stype == IVL_SIT_TRI0 || nx.stype == IVL_SIT_TRI1));
         if (needs_resolv && nx.vtype != IVL_VT_REAL) {
-            bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
+            bool is_wired = nx.wired4();
             for (size_t d = 0; d < nx.drivers.size(); ++d) {
                 bool dly_d = is_delayed(nx.drivers[d]);
                 if (is_wired) {
@@ -844,7 +832,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
     // 5. Delayed node inertial slots
     for (const auto& dn : opt.delayed_nodes) {
         const NexInfo& nx = ir.nexuses[dn.out_nex];
-        bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
+        bool is_wired = nx.wired4();
         bool use_vec8 = !dn.is_real && ((dn.drv_slot >= 0 && !is_wired) || nx.store_vec8);
         if (dn.is_real) {
             out.line("ivl_rt::InertialReal del_%d;", dn.id);
@@ -1019,7 +1007,32 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
         out.indent--;
         out.line("}");
 
-        if (!is_real && nx.store_vec8) {
+        const bool forced_s8 = !is_real && nx.is_forced && nx.store_vec8;
+        if (forced_s8) {
+            // A forced bit is driven strong; us8_ keeps what the drivers give.
+            out.line("void force_s8_%d() {", nx.id);
+            out.indent++;
+            out.line("auto _e = us8_%d;", nx.id);
+            out.line("for (unsigned _i = 0; _i < %u; ++_i) if ((fmask_%d[_i >> 6] >> (_i & 63)) & 1) "
+                     "_e.s[_i] = ivl_rt::make_scalar8(fval_%d.get_bit(_i), 6, 6);", nx.width, nx.id, nx.id);
+            out.line("if (_e.eeq(s8_%d)) return;", nx.id);
+            out.line("s8_%d = _e;", nx.id);
+            for (int32_t tid : opt.nex_comb_fanout[nx.id]) {
+                out.line("mark_comb_dirty(%d);", tid);
+            }
+            for (int32_t did : opt.nex_delayed_fanout[nx.id]) {
+                out.line("mark_del_dirty(%d);", did);
+            }
+            out.indent--;
+            out.line("}");
+            out.line("void set_s8_%d(const ivl_rt::Vec8<%u>& _v8) {", nx.id, nx.width);
+            out.indent++;
+            out.line("us8_%d = _v8;", nx.id);
+            out.line("force_s8_%d();", nx.id);
+            out.line("set_n%d(_v8.reduce4());", nx.id);
+            out.indent--;
+            out.line("}");
+        } else if (!is_real && nx.store_vec8) {
             out.line("void set_s8_%d(const ivl_rt::Vec8<%u>& _v8) {", nx.id, nx.width);
             out.indent++;
             out.line("bool _s8chg = !_v8.eeq(s8_%d);", nx.id);
@@ -1078,6 +1091,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                 out.line("ivl_rt::part_assign<PW>(fval_%d, _off, false, _fv);", nx.id);
             }
             out.line("ivl_rt::set_force_mask_bits<%u>(fmask_%d, _off, PW, true);", nx.width, nx.id);
+            if (forced_s8) out.line("force_s8_%d();", nx.id);
             out.line("auto _eff = ivl_rt::apply_force_mask(unf_%d, fval_%d, fmask_%d);", nx.id, nx.id, nx.id);
             out.line("if (_eff.eeq(n%d)) return;", nx.id);
             out.line("auto _ov = n%d; n%d = _eff;", nx.id, nx.id);
@@ -1099,6 +1113,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             out.indent--;
             out.line("}");
             out.line("ivl_rt::set_force_mask_bits<%u>(fmask_%d, _off, _pw, false);", nx.width, nx.id);
+            if (forced_s8) out.line("force_s8_%d();", nx.id);
             out.line("auto _eff = ivl_rt::apply_force_mask(unf_%d, fval_%d, fmask_%d);", nx.id, nx.id, nx.id);
             out.line("if (_eff.eeq(n%d)) return;", nx.id);
             out.line("auto _ov = n%d; n%d = _eff;", nx.id, nx.id);
@@ -1112,11 +1127,11 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
     for (const auto& cn : opt.comb_nodes) {
         if (cn.kind != CombKind::RESOLV) continue;
         const NexInfo& nx = ir.nexuses[cn.obj_id];
-        bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
+        bool is_wired = nx.wired4();
         out.line("%s void eval_resolv_%d() {", large_netlist ? "__attribute__((noinline))" : "inline", nx.id);
         out.indent++;
+        const char* fn = (nx.stype == IVL_SIT_TRIAND) ? "resolve_wand" : "resolve_wor";
         if (is_wired) {
-            const char* fn = (nx.stype == IVL_SIT_TRIAND) ? "resolve_wand" : "resolve_wor";
             out.line("auto _r = drv_%d_0;", nx.id);
             for (size_t d = 1; d < nx.drivers.size(); ++d) {
                 out.line("_r = _r.%s(drv_%d_%zu);", fn, nx.id, d);
@@ -1128,7 +1143,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             } else {
                 out.line("auto _r = drv_%d_0;", nx.id);
                 for (size_t d = 1; d < nx.drivers.size(); ++d) {
-                    out.line("_r = _r.resolve(drv_%d_%zu);", nx.id, d);
+                    out.line("_r = _r.%s(drv_%d_%zu);", nx.wired_s8 ? fn : "resolve", nx.id, d);
                 }
             }
             if (nx.stype == IVL_SIT_TRI0) {
@@ -1136,7 +1151,9 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             } else if (nx.stype == IVL_SIT_TRI1) {
                 out.line("_r = _r.apply_hiz_default(ivl_rt::make_scalar8(ivl_rt::BIT4_1, 5, 5));");
             }
-            if (nx.store_vec8) {
+            if (nx.wired_s8 && nx.store_vec8) {
+                out.line("set_s8_%d(ivl_rt::Vec8<%u>::from_vec4(_r.reduce4(), 6, 6));", nx.id, nx.width);
+            } else if (nx.store_vec8) {
                 out.line("set_s8_%d(_r);", nx.id);
             } else {
                 out.line("set_n%d(_r.reduce4());", nx.id);
@@ -1159,7 +1176,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
         for (size_t d = lo; d < hi; ++d) {
             const DelayedNode& dn = opt.delayed_nodes[d];
             const NexInfo& nx = ir.nexuses[dn.out_nex];
-            bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
+            bool is_wired = nx.wired4();
             bool use_vec8 = !dn.is_real && ((dn.drv_slot >= 0 && !is_wired) || nx.store_vec8);
             std::string act;
             if (dn.is_real) {
@@ -1391,7 +1408,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             } else if (cn.kind == CombKind::LOGIC) {
                 const LogicInfo& l = ir.logics[cn.obj_id];
                 const NexInfo& onx = ir.nexuses[cn.out_nex];
-                bool is_wired = (onx.stype == IVL_SIT_TRIAND || onx.stype == IVL_SIT_TRIOR);
+                bool is_wired = onx.wired4();
                 if (cn.drv_slot >= 0) {
                     std::string expr = is_wired ? emit_logic_vec4_expr(ir, opt, l) : emit_logic_vec8_expr(ir, opt, l);
                     out.line("drv_%d_%d = %s;", cn.out_nex, cn.drv_slot, expr.c_str());
@@ -1412,7 +1429,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                     out.line("{ auto _cur = n%d; ivl_rt::set_slice<%u, %u>(_cur, %s); set_n%d(_cur); }",
                              cn.out_nex, base, pw, struct_nex_read(ir, opt, lp.in_nex[0]).c_str(), cn.out_nex);
                 } else {
-                    bool is_wired = (onx.stype == IVL_SIT_TRIAND || onx.stype == IVL_SIT_TRIOR);
+                    bool is_wired = onx.wired4();
                     if (cn.drv_slot >= 0) {
                         std::string expr = is_wired ? emit_lpm_expr(ir, opt, lp) : emit_lpm_vec8_expr(ir, opt, lp);
                         out.line("drv_%d_%d = %s;", cn.out_nex, cn.drv_slot, expr.c_str());
@@ -1443,7 +1460,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
         for (size_t d = lo; d < hi; ++d) {
             const DelayedNode& dn = opt.delayed_nodes[d];
             const NexInfo& nx = ir.nexuses[dn.out_nex];
-            bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
+            bool is_wired = nx.wired4();
             bool use_vec8 = !dn.is_real && ((dn.drv_slot >= 0 && !is_wired) || nx.store_vec8);
 
             std::string val_expr;
