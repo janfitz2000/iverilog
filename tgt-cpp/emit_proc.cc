@@ -291,6 +291,19 @@ static void emit_lval_write(std::ostringstream& os, const std::string& ind,
     }
 }
 
+// The runtime warning for an unmatched unique/priority case without a
+// default, or "" if the statement needs none.
+static std::string case_warning(const DesignIR& ir, ivl_statement_t st,
+                                int32_t scope_id, const char* now) {
+    ivl_case_quality_t qual = ivl_stmt_case_quality(st);
+    if (ivl_statement_type(st) == IVL_ST_CASER || scope_id < 0 ||
+        (qual != IVL_CASE_QUALITY_UNIQUE && qual != IVL_CASE_QUALITY_PRIORITY))
+        return "";
+    return std::string("ivl_rt::warn_unhandled_case(\"") + escape_c_string(ivl_stmt_file(st)) +
+           "\", " + std::to_string(ivl_stmt_lineno(st)) + "U, " + now + ", \"" +
+           escape_c_string(full_scope_name(ir.scopes[scope_id].scope).c_str()) + "\");";
+}
+
 // Emit arguments array + format_display call for $display/$write/$strobe/$monitor
 static void emit_format_call(std::ostringstream& os, const std::string& ind,
                              const DesignIR& ir, ivl_statement_t st,
@@ -300,46 +313,20 @@ static void emit_format_call(std::ostringstream& os, const std::string& ind,
     int units = (cur_scope_id >= 0) ? ivl_scope_time_units(ir.scopes[cur_scope_id].scope) : ir.time_precision;
     int scope_prec = (cur_scope_id >= 0) ? ivl_scope_time_precision(ir.scopes[cur_scope_id].scope) : ir.time_precision;
     std::string sc_name = (cur_scope_id >= 0) ? escape_c_string(full_scope_name(ir.scopes[cur_scope_id].scope).c_str()) : "";
+    // Task name and source location, for format warnings.
+    std::string where = std::string("\"") + ivl_stmt_name(st) + "\", \"" +
+                        escape_c_string(ivl_stmt_file(st)) + "\", " +
+                        std::to_string(ivl_stmt_lineno(st)) + "U";
 
     os << ind << "{\n";
     if (np == 0) {
         os << ind << "  ivl_rt::format_display('" << def_fmt << "', " << (newline ? "true" : "false")
-           << ", \"" << sc_name << "\", " << units << ", " << scope_prec << ", " << ir.time_precision << ", nullptr, 0);\n";
+           << ", \"" << sc_name << "\", " << units << ", " << scope_prec << ", " << ir.time_precision << ", " << where << ", nullptr, 0);\n";
         os << ind << "}\n";
         return;
     }
 
-    // Pre-scan format strings to mark which parameter indices are consumed by %v / %V
-    std::vector<bool> arg_is_v(np, false);
-    {
-        unsigned idx = 0;
-        while (idx < np) {
-            ivl_expr_t p = ivl_stmt_parm(st, idx);
-            if (p && ivl_expr_type(p) == IVL_EX_STRING) {
-                std::string fs = unescape_ivl_string(ivl_expr_string(p));
-                ++idx;
-                for (size_t k = 0; k < fs.size(); ++k) {
-                    if (fs[k] != '%') continue;
-                    ++k;
-                    if (k >= fs.size()) break;
-                    if (fs[k] == '%') continue;
-                    while (k < fs.size() && (fs[k] == '-' || fs[k] == '+' || fs[k] == ' ' || fs[k] == '#' ||
-                                             fs[k] == '.' || fs[k] == '*' || (fs[k] >= '0' && fs[k] <= '9'))) {
-                        ++k;
-                    }
-                    if (k >= fs.size()) break;
-                    char sp = fs[k];
-                    if (sp == 'm' || sp == 'M') continue;
-                    if (idx < np) {
-                        if (sp == 'v' || sp == 'V') arg_is_v[idx] = true;
-                        ++idx;
-                    }
-                }
-            } else {
-                ++idx;
-            }
-        }
-    }
+    std::vector<char> arg_spec = fmt_arg_specs(st);
 
     // Evaluate vector arguments into locals so pointers inside FmtArg stay valid
     std::vector<std::string> arg_inits;
@@ -350,7 +337,35 @@ static void emit_format_call(std::ostringstream& os, const std::string& ind,
             arg_inits.push_back("ivl_rt::make_str_arg(\" \")");
             continue;
         }
-        if (arg_is_v[i] && ivl_expr_width(p) == 1 && ivl_expr_value(p) != IVL_VT_REAL) {
+        // Vector nets: a whole net, array word or constant part select.
+        if (arg_spec[i] == 'v' && ivl_expr_width(p) > 1) {
+            ivl_expr_t sub = p;
+            uint64_t base = 0, word = 0;
+            if (ivl_expr_type(p) == IVL_EX_SELECT && ivl_expr_oper2(p) &&
+                extract_const_u64(ivl_expr_oper2(p), base) && base < 65536 &&
+                !(ivl_expr_signed(ivl_expr_oper2(p)) &&
+                  (base >> (ivl_expr_width(ivl_expr_oper2(p)) - 1)) != 0)) {
+                sub = ivl_expr_oper1(p);
+            }
+            if (sub && ivl_expr_type(sub) == IVL_EX_SIGNAL) {
+                int32_t sid = ir.sig_id_of(ivl_expr_signal(sub));
+                if (sid >= 0 && !ir.sigs[sid].is_auto) {
+                    const SignalInfo& si = ir.sigs[sid];
+                    int32_t nex = si.is_array ? -1 : si.nex_id;
+                    if (si.is_array && ivl_expr_oper1(sub) && extract_const_u64(ivl_expr_oper1(sub), word) &&
+                        word < si.word_nex_ids.size()) {
+                        nex = si.word_nex_ids[word];
+                    }
+                    if (nex >= 0 && ir.nexuses[nex].store_vec8 && base + ivl_expr_width(p) <= si.width) {
+                        arg_inits.push_back("ivl_rt::make_strength_vec_arg(" + self_prefix + "s8_" +
+                                            std::to_string(nex) + ".s + " + std::to_string(base) + ", " +
+                                            std::to_string(ivl_expr_width(p)) + "U)");
+                        continue;
+                    }
+                }
+            }
+        }
+        if (arg_spec[i] == 'v' && ivl_expr_width(p) == 1 && ivl_expr_value(p) != IVL_VT_REAL) {
             std::string s8_expr;
             if (ivl_expr_type(p) == IVL_EX_SIGNAL) {
                 int32_t sid = ir.sig_id_of(ivl_expr_signal(p));
@@ -456,7 +471,7 @@ static void emit_format_call(std::ostringstream& os, const std::string& ind,
     }
     os << ind << "  };\n";
     os << ind << "  ivl_rt::format_display('" << def_fmt << "', " << (newline ? "true" : "false")
-       << ", \"" << sc_name << "\", " << units << ", " << scope_prec << ", " << ir.time_precision << ", _fargs, " << np << ");\n";
+       << ", \"" << sc_name << "\", " << units << ", " << scope_prec << ", " << ir.time_precision << ", " << where << ", _fargs, " << np << ");\n";
     os << ind << "}\n";
 }
 
@@ -1502,6 +1517,9 @@ static void emit_nonsuspend_stmt(std::ostringstream& os, const std::string& ind,
                     os << ind << "  " << (first ? "" : "else ") << "{\n";
                     emit_nonsuspend_stmt(os, ind + "    ", g, ivl_stmt_case_stmt(st, unsigned(def_idx)), cur_scope_id, cur_func_scope, fmode, cont_lbl);
                     os << ind << "  }\n";
+                } else {
+                    std::string warn = case_warning(ir, st, cur_scope_id, "sched.now");
+                    if (!warn.empty()) os << ind << "  " << (first ? "" : "else ") << "{ " << warn << " }\n";
                 }
             }
             os << ind << "}\n";
@@ -1765,6 +1783,10 @@ void SmBuilder::emit_stmt(ivl_statement_t st, int32_t cur_scope_id, int inline_d
                                                                 : ("_ce.casex_match(" + iv + ")");
                     cur() << "          if (" << mexpr << ") { st.pc = " << item_pcs[i] << "; continue; }\n";
                 }
+            }
+            if (def_idx < 0) {
+                std::string warn = case_warning(ir, st, cur_scope_id, "sched.now");
+                if (!warn.empty()) cur() << "          " << warn << "\n";
             }
             cur() << "          st.pc = " << (def_idx >= 0 ? item_pcs[def_idx] : join_pc) << "; continue;\n";
             cur() << "        }\n";

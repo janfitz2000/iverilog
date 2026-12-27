@@ -1,4 +1,5 @@
 #include "ivl_rt.hpp"
+#include <cstdarg>
 
 #include <array>
 #include <ctime>
@@ -1552,21 +1553,6 @@ static double arg_vec4_to_real(const FmtArg& a) noexcept {
     return res;
 }
 
-static uint32_t str_to_vec4_words(const char* sval, std::vector<uint64_t>& a,
-                                  std::vector<uint64_t>& b) {
-    size_t len = sval ? std::strlen(sval) : 0;
-    uint32_t width = (len > 0) ? uint32_t(len * 8) : 8U;
-    uint32_t nw = (width + 63U) / 64U;
-    a.assign(nw, 0ULL);
-    b.assign(nw, 0ULL);
-    for (size_t i = 0; i < len; ++i) {
-        uint32_t byte_pos = uint32_t(len - 1 - i);
-        uint32_t bit_pos = byte_pos * 8U;
-        a[bit_pos >> 6] |= (uint64_t(static_cast<uint8_t>(sval[i])) << (bit_pos & 63U));
-    }
-    return width;
-}
-
 static uint64_t pow10_u64(int e) noexcept {
     uint64_t r = 1;
     while (e > 0) { r *= 10; --e; }
@@ -1676,7 +1662,7 @@ static std::string get_time_real(double value, int prec, int time_units) {
     return rtn;
 }
 
-static void emit_padded(std::string& out, const std::string& val, int width, bool ljust, bool zero_pad) {
+static void emit_padded(std::string& out, const std::string& val, int width, bool ljust, char pad_ch = ' ') {
     if (width <= 0 || int(val.size()) >= width) {
         out.append(val);
         return;
@@ -1685,12 +1671,8 @@ static void emit_padded(std::string& out, const std::string& val, int width, boo
     if (ljust) {
         out.append(val);
         out.append(pad, ' ');
-    } else if (zero_pad && !val.empty() && val[0] == '-') {
-        out.push_back('-');
-        out.append(pad, '0');
-        out.append(val.data() + 1, val.size() - 1);
     } else {
-        out.append(pad, zero_pad ? '0' : ' ');
+        out.append(pad, pad_ch);
         out.append(val);
     }
 }
@@ -1703,8 +1685,275 @@ static inline bool is_time_kind(FmtArg::Kind k) noexcept {
     return k == FmtArg::TIME || k == FmtArg::STIME;
 }
 
+static std::string printf_str(const char* fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int len = std::vsnprintf(nullptr, 0, fmt, ap);
+    va_end(ap);
+    std::string s(len > 0 ? size_t(len) : 0, '\0');
+    if (len > 0) std::vsnprintf(s.data(), size_t(len) + 1, fmt, ap2);
+    va_end(ap2);
+    return s;
+}
+
+// vpi_printf-style diagnostics go to stdout, interleaved with the output.
+static void fmt_warning(const char* file, unsigned line, const char* what,
+                        const char* task, const std::string& spec) {
+    std::fprintf(stdout, "WARNING: %s:%u: %s %s%s.\n", file, line, what, task, spec.c_str());
+}
+
+// One conversion specification of a format string. Mirrors get_format()
+// and get_format_char() in vpi/sys_display.c.
+struct FmtSpec {
+    bool ljust = false, plus = false, ld_zero = false;
+    int width = -1, prec = -1;
+    char spec = '\0';
+
+    std::string text() const {
+        std::string t = "<%";
+        if (ljust) t += '-';
+        if (plus) t += '+';
+        if (ld_zero) t += '0';
+        if (width != -1) t += std::to_string(width);
+        if (prec != -1) t += "." + std::to_string(prec);
+        if (spec) t += spec;
+        return t + ">";
+    }
+};
+
+static const char* parse_spec(const char* p, FmtSpec& f) noexcept {
+    auto digits = [&p]() {
+        int v = 0;
+        while (std::isdigit(static_cast<unsigned char>(*p))) v = v * 10 + (*p++ - '0');
+        return v;
+    };
+    while (*p == '-' || *p == '+') {
+        if (*p == '-') f.ljust = true;
+        else f.plus = true;
+        ++p;
+    }
+    if (*p == '0') { f.ld_zero = true; ++p; }
+    if (std::isdigit(static_cast<unsigned char>(*p))) f.width = digits();
+    if (*p == '.') { ++p; f.prec = digits(); }
+    f.spec = *p;
+    if (*p) ++p;
+    return p;
+}
+
+static std::string strip_zeros(const std::string& s) {
+    size_t pos = 0;
+    while (pos + 1 < s.size() && s[pos] == '0') ++pos;
+    return s.substr(pos);
+}
+
+// Format one argument for a specification that consumes one.
+static void format_arg(std::string& out, const FmtSpec& f, char lspec, const FmtArg& arg,
+                       int scope_units, int scope_prec,
+                       const char* task, const char* file, unsigned line) {
+    FmtArg a = arg;
+    // Strings, strengths and times are plain vectors to most conversions.
+    std::vector<uint64_t> wa, wb;
+    if (a.kind == FmtArg::STR && lspec != 's') {
+        size_t len = a.width > 0 ? size_t(a.width) : (a.sval ? std::strlen(a.sval) : 0);
+        uint32_t sw = len ? uint32_t(len * 8) : 8U;
+        wa.assign((sw + 63U) / 64U, 0ULL);
+        wb.assign(wa.size(), 0ULL);
+        for (size_t i = 0; i < len; ++i) {
+            size_t bit = (len - 1 - i) * 8;
+            wa[bit >> 6] |= uint64_t(static_cast<uint8_t>(a.sval[i])) << (bit & 63U);
+        }
+        a = FmtArg{FmtArg::VEC4, sw, false, wa.data(), wb.data(), 0.0, nullptr, 0, 0};
+    } else if (is_time_kind(a.kind) && std::strchr("scvuz", lspec)) {
+        wa.assign(1, a.tval);
+        wb.assign(1, 0ULL);
+        a = FmtArg{FmtArg::VEC4, a.width, false, wa.data(), wb.data(), 0.0, nullptr, 0, 0};
+    } else if (a.kind == FmtArg::STRENGTH && lspec != 'v') {
+        uint8_t bit = scalar8_to_bit4(a.s8);
+        wa.assign(1, bit & 1U);
+        wb.assign(1, (bit >> 1) & 1U);
+        a = FmtArg{FmtArg::VEC4, 1, false, wa.data(), wb.data(), 0.0, nullptr, 0, 0};
+    }
+
+    bool real = is_real_kind(a.kind);
+    bool ljust = f.ljust;
+    int width = f.width;
+
+    switch (lspec) {
+    case 'b':
+    case 'o':
+    case 'h':
+    case 'x': {
+        std::string s;
+        if (real) {
+            // A real is rounded to an integer and printed without padding.
+            unsigned long long v = static_cast<unsigned long long>(std::llround(a.dval));
+            if (lspec == 'o') s = printf_str("%llo", v);
+            else if (lspec != 'b') s = printf_str("%llx", v);
+            else {
+                Vec4<64> rv = real_to_vec4<64>(a.dval);
+                s = format_vec4_bin(make_arg(rv, false));
+                if (a.kind != FmtArg::REALTIME) s = strip_zeros(s);
+            }
+        } else if (is_time_kind(a.kind)) {
+            unsigned long long v = a.tval;
+            if (lspec == 'o') s = printf_str("%llo", v);
+            else if (lspec != 'b') s = printf_str("%llx", v);
+            else {
+                Vec4<64> tv;
+                tv.a = a.tval;
+                tv.b = 0;
+                s = format_vec4_bin(make_arg(tv, false));
+            }
+        } else {
+            s = (lspec == 'b') ? format_vec4_bin(a)
+              : (lspec == 'o') ? format_vec4_oct(a) : format_vec4_hex(a, false);
+        }
+        char pad = ' ';
+        if (f.ld_zero) {
+            if (width < 0 || ljust) s = strip_zeros(s);
+            else pad = '0';
+        }
+        emit_padded(out, s, width, ljust, pad);
+        break;
+    }
+    case 'c': {
+        unsigned ch = 0;
+        if (real) {
+            ch = unsigned(std::llround(a.dval));
+        } else {
+            for (uint32_t i = 0; i < 8; ++i) {
+                if (arg_get_bit(a, i) == BIT4_1) ch |= 1U << i;
+            }
+        }
+        emit_padded(out, std::string(1, char(ch)), width, ljust, f.ld_zero ? '0' : ' ');
+        break;
+    }
+    case 'd': {
+        std::string s;
+        int def_w = 0;
+        if (is_time_kind(a.kind)) {
+            s = std::to_string(a.tval);
+            def_w = (a.kind == FmtArg::STIME) ? 10 : 20;
+        } else if (real) {
+            s = std::isnan(a.dval) ? std::string("nan") : printf_str("%0.0f", std::round(a.dval));
+        } else {
+            s = format_vec4_dec(a);
+            def_w = calc_dec_size(a.width, a.is_signed);
+        }
+        if (width < 0) width = f.ld_zero ? 0 : def_w;
+        bool neg = !s.empty() && s[0] == '-';
+        if (f.plus && !neg) s.insert(0, 1, '+');
+        if (f.ld_zero && !ljust && int(s.size()) < width) {
+            s.insert((neg || f.plus) ? 1 : 0, size_t(width) - s.size(), '0');
+        }
+        emit_padded(out, s, width, ljust);
+        break;
+    }
+    case 'e':
+    case 'f':
+    case 'g': {
+        double dv = 0.0;
+        if (real) dv = a.dval;
+        else if (is_time_kind(a.kind)) dv = double(a.tval);
+        else dv = arg_vec4_to_real(a);
+        std::string cf = f.text();
+        cf = cf.substr(1, cf.size() - 2);
+        if (cf.back() == 'F') cf.back() = 'f';
+        out.append(printf_str(cf.c_str(), dv));
+        break;
+    }
+    case 's': {
+        if (real) {
+            fmt_warning(file, line, "incompatible value for", task, f.text());
+            out.append(f.text());
+            break;
+        }
+        std::string s;
+        int def_w = 0;
+        if (a.kind == FmtArg::STR) {
+            size_t raw_len = (a.width > 0) ? size_t(a.width) : (a.sval ? std::strlen(a.sval) : 0);
+            s.reserve(raw_len);
+            for (size_t k = 0; k < raw_len; ++k) {
+                char ch = a.sval[k];
+                if (ch == '\0' && s.empty()) continue;
+                s.push_back(ch ? ch : ' ');
+            }
+            def_w = int(raw_len);
+        } else {
+            s = format_vec4_str(a);
+            def_w = int((a.width + 7) / 8);
+        }
+        if (width < 0) width = f.ld_zero ? 0 : def_w;
+        emit_padded(out, s, width, ljust);
+        break;
+    }
+    case 't': {
+        // '+' is the Icarus extension that prints in the scope's time unit.
+        std::string saved_suff;
+        int units = scope_units;
+        if (f.plus) {
+            saved_suff = g_timeformat.suff;
+            g_timeformat.suff = units < -12 ? " fs" : units < -9 ? " ps" : units < -6 ? " ns"
+                              : units < -3 ? " us" : units < 0 ? " ms" : " s";
+            units = scope_prec + (3 + (units % 3)) % 3;
+        }
+        int use_prec = (f.prec >= 0) ? f.prec : g_timeformat.prec;
+        std::string tstr;
+        if (real) tstr = get_time_real(a.dval, use_prec, units);
+        else if (is_time_kind(a.kind)) tstr = get_time(std::to_string(a.tval), use_prec, units);
+        else tstr = get_time(format_vec4_dec(a), use_prec, units);
+        if (f.plus) g_timeformat.suff = saved_suff;
+
+        if (width < 0) width = f.ld_zero ? 0 : g_timeformat.width;
+        emit_padded(out, tstr, width, ljust, (f.ld_zero && f.width >= 0) ? '0' : ' ');
+        break;
+    }
+    case 'u':
+    case 'z': {
+        // Raw 32-bit words: %u is the 2-state value, %z is aval/bval pairs.
+        for (uint32_t word = 0; word < (a.width + 31) / 32; ++word) {
+            uint32_t av = 0, bv = 0;
+            for (uint32_t i = 0; i < 32; ++i) {
+                uint8_t bit = arg_get_bit(a, word * 32 + i);
+                av |= uint32_t(bit & 1U) << i;
+                bv |= uint32_t(bit >> 1) << i;
+            }
+            if (lspec == 'u') av &= ~bv;
+            out.append(reinterpret_cast<const char*>(&av), 4);
+            if (lspec == 'z') out.append(reinterpret_cast<const char*>(&bv), 4);
+        }
+        break;
+    }
+    case 'v': {
+        std::string s;
+        if (a.kind == FmtArg::STRENGTH && a.s8v) {
+            for (int bit = int(a.width) - 1; bit >= 0; --bit) {
+                s.append(format_scalar8_str(a.s8v[bit]));
+                if (bit > 0) s.push_back('_');
+            }
+        } else if (a.kind == FmtArg::STRENGTH) {
+            s = format_scalar8_str(a.s8);
+        } else if (real) {
+            fmt_warning(file, line, "incompatible value for", task, f.text());
+            out.append(f.text());
+            break;
+        } else {
+            for (int bit = int(a.width) - 1; bit >= 0; --bit) {
+                uint8_t s8 = make_scalar8(arg_get_bit(a, uint32_t(bit)), 6, 6);
+                s.append(format_scalar8_str(s8));
+                if (bit > 0) s.push_back('_');
+            }
+        }
+        emit_padded(out, s, width, ljust);
+        break;
+    }
+    }
+}
+
 void format_display(char default_fmt, bool newline, const char* scope_name,
                     int scope_units, int scope_prec, int design_prec,
+                    const char* task, const char* file, unsigned line,
                     const FmtArg* args, size_t nargs) {
     if (!g_timeformat.initialized) {
         reset_timeformat(design_prec);
@@ -1724,210 +1973,49 @@ void format_display(char default_fmt, bool newline, const char* scope_name,
                     out.push_back(*p++);
                     continue;
                 }
-                ++p;
-                if (*p == '\0') { out.push_back('%'); break; }
-                if (*p == '%') { out.push_back('%'); ++p; continue; }
+                FmtSpec f;
+                p = parse_spec(p + 1, f);
+                char lspec = char(std::tolower(static_cast<unsigned char>(f.spec)));
+                bool sized = f.ljust || f.plus || f.ld_zero || f.width != -1 || f.prec != -1;
+                auto invalid = [&](bool bad) {
+                    if (bad) fmt_warning(file, line, "invalid format", task, f.text());
+                };
 
-                bool ljust = false, ld_zero = false;
-                int width = -1, prec = -1;
-                if (*p == '-') { ljust = true; ++p; }
-                if (*p == '0') { ld_zero = true; ++p; }
-                if (std::isdigit(static_cast<unsigned char>(*p))) {
-                    width = 0;
-                    while (std::isdigit(static_cast<unsigned char>(*p))) {
-                        width = width * 10 + (*p - '0');
-                        ++p;
+                switch (lspec) {
+                case '\0':
+                    fmt_warning(file, line, "a single % at the end of format string",
+                                task, f.text() + " will be displayed as '%'");
+                    [[fallthrough]];
+                case '%':
+                    invalid(sized);
+                    out.push_back('%');
+                    break;
+                case 'm':
+                    invalid(f.plus || f.prec != -1);
+                    emit_padded(out, scope_name ? scope_name : "", f.width, f.ljust);
+                    break;
+                case 'l':
+                    std::fprintf(stdout, "WARNING: %s:%u: %%%c currently unsupported %s%s.\n",
+                                 file, line, f.spec, task, f.text().c_str());
+                    out.append(f.text());
+                    break;
+                case 'b': case 'o': case 'h': case 'x': case 'c': case 'd':
+                case 'e': case 'f': case 'g': case 's': case 't': case 'u':
+                case 'v': case 'z': case 'p':
+                    if (lspec == 'u' || lspec == 'z') invalid(sized);
+                    else if (lspec == 'd') invalid(f.prec != -1);
+                    else if (!std::strchr("efgt", lspec)) invalid(f.plus || f.prec != -1);
+                    if (idx >= nargs) {
+                        fmt_warning(file, line, "missing argument for", task, f.text());
+                        out.append(f.text());
+                        break;
                     }
-                }
-                if (*p == '.') {
-                    ++p;
-                    prec = 0;
-                    while (std::isdigit(static_cast<unsigned char>(*p))) {
-                        prec = prec * 10 + (*p - '0');
-                        ++p;
-                    }
-                }
-                char spec = *p ? *p++ : '\0';
-                if (spec == '\0') break;
-                char lspec = char(std::tolower(static_cast<unsigned char>(spec)));
-
-                if (lspec == 'm') {
-                    emit_padded(out, scope_name ? scope_name : "", width < 0 ? 0 : width, ljust, false);
-                    continue;
-                }
-                if (idx >= nargs) break;
-                const FmtArg& a = args[idx++];
-
-                if (lspec == 'd') {
-                    std::string s;
-                    int def_w = 0;
-                    if (is_time_kind(a.kind)) {
-                        char b[32];
-                        std::snprintf(b, sizeof(b), "%llu", static_cast<unsigned long long>(a.tval));
-                        s = b;
-                        def_w = (a.kind == FmtArg::STIME) ? 10 : 20;
-                    } else if (is_real_kind(a.kind)) {
-                        if (std::isnan(a.dval)) {
-                            s = "nan";
-                        } else {
-                            double r = std::round(a.dval);
-                            int len = std::snprintf(nullptr, 0, "%0.0f", r);
-                            if (len > 0) {
-                                s.resize(size_t(len));
-                                std::snprintf(s.data(), size_t(len) + 1, "%0.0f", r);
-                            } else {
-                                s = "0";
-                            }
-                        }
-                        def_w = 0;
-                    } else if (a.kind == FmtArg::STR) {
-                        std::vector<uint64_t> wa, wb;
-                        uint32_t sw = str_to_vec4_words(a.sval, wa, wb);
-                        FmtArg sa{FmtArg::VEC4, sw, false, wa.data(), wb.data(), 0.0, nullptr, 0, 0};
-                        s = format_vec4_dec(sa);
-                        def_w = calc_dec_size(sw, false);
-                    } else {
-                        s = format_vec4_dec(a);
-                        def_w = calc_dec_size(a.width, a.is_signed);
-                    }
-                    int w = (width >= 0) ? width : (ld_zero ? 0 : def_w);
-                    emit_padded(out, s, w, ljust, ld_zero && width >= 0);
-                } else if (lspec == 'h' || lspec == 'x') {
-                    std::string s;
-                    if (is_time_kind(a.kind)) {
-                        char b[32];
-                        if (a.kind == FmtArg::STIME) {
-                            std::snprintf(b, sizeof(b), "%08llx", static_cast<unsigned long long>(a.tval));
-                        } else {
-                            std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(a.tval));
-                        }
-                        s = b;
-                    } else if (is_real_kind(a.kind)) {
-                        Vec4<64> rv = real_to_vec4<64>(a.dval);
-                        s = format_vec4_hex(make_arg(rv, false), false);
-                    } else if (a.kind == FmtArg::STR) {
-                        std::vector<uint64_t> wa, wb;
-                        uint32_t sw = str_to_vec4_words(a.sval, wa, wb);
-                        FmtArg sa{FmtArg::VEC4, sw, false, wa.data(), wb.data(), 0.0, nullptr, 0, 0};
-                        s = format_vec4_hex(sa, false);
-                    } else {
-                        s = format_vec4_hex(a, false);
-                    }
-                    if (ld_zero && width < 0) {
-                        size_t pos = 0;
-                        while (pos + 1 < s.size() && s[pos] == '0') ++pos;
-                        s = s.substr(pos);
-                    }
-                    int w = (width >= 0) ? width : 0;
-                    emit_padded(out, s, w, ljust, ld_zero);
-                } else if (lspec == 'b') {
-                    std::string s;
-                    if (is_real_kind(a.kind)) {
-                        Vec4<64> rv = real_to_vec4<64>(a.dval);
-                        s = format_vec4_bin(make_arg(rv, false));
-                    } else if (a.kind == FmtArg::STR) {
-                        std::vector<uint64_t> wa, wb;
-                        uint32_t sw = str_to_vec4_words(a.sval, wa, wb);
-                        FmtArg sa{FmtArg::VEC4, sw, false, wa.data(), wb.data(), 0.0, nullptr, 0, 0};
-                        s = format_vec4_bin(sa);
-                    } else {
-                        s = format_vec4_bin(a);
-                    }
-                    if (ld_zero && width < 0) {
-                        size_t pos = 0;
-                        while (pos + 1 < s.size() && s[pos] == '0') ++pos;
-                        s = s.substr(pos);
-                    }
-                    int w = (width >= 0) ? width : 0;
-                    emit_padded(out, s, w, ljust, ld_zero);
-                } else if (lspec == 'o') {
-                    std::string s;
-                    if (is_real_kind(a.kind)) {
-                        Vec4<64> rv = real_to_vec4<64>(a.dval);
-                        s = format_vec4_oct(make_arg(rv, false));
-                    } else if (a.kind == FmtArg::STR) {
-                        std::vector<uint64_t> wa, wb;
-                        uint32_t sw = str_to_vec4_words(a.sval, wa, wb);
-                        FmtArg sa{FmtArg::VEC4, sw, false, wa.data(), wb.data(), 0.0, nullptr, 0, 0};
-                        s = format_vec4_oct(sa);
-                    } else {
-                        s = format_vec4_oct(a);
-                    }
-                    if (ld_zero && width < 0) {
-                        size_t pos = 0;
-                        while (pos + 1 < s.size() && s[pos] == '0') ++pos;
-                        s = s.substr(pos);
-                    }
-                    int w = (width >= 0) ? width : 0;
-                    emit_padded(out, s, w, ljust, ld_zero);
-                } else if (lspec == 't') {
-                    int use_prec = (prec >= 0) ? prec : g_timeformat.prec;
-                    std::string tstr;
-                    if (is_real_kind(a.kind)) {
-                        tstr = get_time_real(a.dval, use_prec, scope_units);
-                    } else if (is_time_kind(a.kind)) {
-                        char b[32];
-                        std::snprintf(b, sizeof(b), "%llu", static_cast<unsigned long long>(a.tval));
-                        tstr = get_time(b, use_prec, scope_units);
-                    } else if (a.kind == FmtArg::VEC4) {
-                        tstr = get_time(format_vec4_dec(a), use_prec, scope_units);
-                    } else if (a.kind == FmtArg::STR) {
-                        tstr = get_time(a.sval ? a.sval : "0", use_prec, scope_units);
-                    }
-                    int w = (width >= 0) ? width : (ld_zero ? 0 : g_timeformat.width);
-                    emit_padded(out, tstr, w, ljust, ld_zero && width >= 0 && !ljust);
-                } else if (lspec == 's') {
-                    std::string s;
-                    int def_w = 0;
-                    if (a.kind == FmtArg::STR) {
-                        size_t raw_len = (a.width > 0) ? size_t(a.width) : (a.sval ? std::strlen(a.sval) : 0);
-                        s.reserve(raw_len);
-                        for (size_t k = 0; k < raw_len; ++k) {
-                            char ch = a.sval[k];
-                            if (ch == '\0' && s.empty()) continue;
-                            s.push_back(ch ? ch : ' ');
-                        }
-                        def_w = int(raw_len);
-                    } else {
-                        s = format_vec4_str(a);
-                        def_w = int((a.width + 7) / 8);
-                    }
-                    int w = (width >= 0) ? width : (ld_zero ? 0 : def_w);
-                    emit_padded(out, s, w, ljust, false);
-                } else if (lspec == 'c') {
-                    char ch = '\0';
-                    if (a.kind == FmtArg::VEC4 && a.a) ch = char(a.a[0] & 0xFFU);
-                    else if (a.kind == FmtArg::STR && a.sval && a.sval[0]) ch = a.sval[0];
-                    out.push_back(ch);
-                } else if (lspec == 'v') {
-                    std::string s;
-                    if (a.kind == FmtArg::STRENGTH) {
-                        s = format_scalar8_str(a.s8);
-                    } else if (a.kind == FmtArg::VEC4 && a.width > 0) {
-                        for (int bit = int(a.width) - 1; bit >= 0; --bit) {
-                            uint8_t s8 = make_scalar8(arg_get_bit(a, uint32_t(bit)), 6, 6);
-                            s.append(format_scalar8_str(s8));
-                            if (bit > 0) s.push_back('_');
-                        }
-                    }
-                    int w = (width >= 0) ? width : 0;
-                    emit_padded(out, s, w, ljust, false);
-                } else if (lspec == 'f' || lspec == 'e' || lspec == 'g') {
-                    double dv = 0.0;
-                    if (is_real_kind(a.kind)) dv = a.dval;
-                    else if (is_time_kind(a.kind)) dv = double(a.tval);
-                    else if (a.kind == FmtArg::VEC4) dv = arg_vec4_to_real(a);
-                    char fbuf[32];
-                    if (width >= 0 && prec >= 0) std::snprintf(fbuf, sizeof(fbuf), "%%%s%d.%d%c", ljust ? "-" : "", width, prec, spec);
-                    else if (width >= 0) std::snprintf(fbuf, sizeof(fbuf), "%%%s%d%c", ljust ? "-" : "", width, spec);
-                    else if (prec >= 0) std::snprintf(fbuf, sizeof(fbuf), "%%.%d%c", prec, spec);
-                    else std::snprintf(fbuf, sizeof(fbuf), "%%%c", spec);
-                    int len = std::snprintf(nullptr, 0, fbuf, dv);
-                    if (len > 0) {
-                        std::string vbuf(size_t(len), '\0');
-                        std::snprintf(vbuf.data(), size_t(len) + 1, fbuf, dv);
-                        out.append(vbuf);
-                    }
+                    format_arg(out, f, lspec, args[idx++], scope_units, scope_prec, task, file, line);
+                    break;
+                default:
+                    fmt_warning(file, line, "unknown format", task, f.text());
+                    out.append(f.text());
+                    break;
                 }
             }
         } else {
@@ -1935,27 +2023,13 @@ void format_display(char default_fmt, bool newline, const char* scope_name,
             if (cur.kind == FmtArg::REALTIME) {
                 int use_prec = scope_units - scope_prec;
                 if (use_prec < 0) use_prec = 0;
-                int len = std::snprintf(nullptr, 0, "%.*f", use_prec, cur.dval);
-                if (len > 0) {
-                    std::string vbuf(size_t(len), '\0');
-                    std::snprintf(vbuf.data(), size_t(len) + 1, "%.*f", use_prec, cur.dval);
-                    out.append(vbuf);
-                }
+                out.append(printf_str("%.*f", use_prec, cur.dval));
             } else if (cur.kind == FmtArg::REAL) {
-                int len = std::snprintf(nullptr, 0, "%#g", cur.dval);
-                if (len > 0) {
-                    std::string vbuf(size_t(len), '\0');
-                    std::snprintf(vbuf.data(), size_t(len) + 1, "%#g", cur.dval);
-                    out.append(vbuf);
-                }
+                out.append(printf_str("%#g", cur.dval));
             } else if (cur.kind == FmtArg::STIME) {
-                char b[32];
-                std::snprintf(b, sizeof(b), "%10llu", static_cast<unsigned long long>(cur.tval));
-                out.append(b);
+                out.append(printf_str("%10llu", static_cast<unsigned long long>(cur.tval)));
             } else if (cur.kind == FmtArg::TIME) {
-                char b[32];
-                std::snprintf(b, sizeof(b), "%20llu", static_cast<unsigned long long>(cur.tval));
-                out.append(b);
+                out.append(printf_str("%20llu", static_cast<unsigned long long>(cur.tval)));
             } else if (cur.kind == FmtArg::STRENGTH) {
                 out.append(format_scalar8_str(cur.s8));
             } else {
@@ -1963,8 +2037,7 @@ void format_display(char default_fmt, bool newline, const char* scope_name,
                 else if (default_fmt == 'b') out.append(format_vec4_bin(cur));
                 else if (default_fmt == 'o') out.append(format_vec4_oct(cur));
                 else {
-                    std::string s = format_vec4_dec(cur);
-                    emit_padded(out, s, calc_dec_size(cur.width, cur.is_signed), false, false);
+                    emit_padded(out, format_vec4_dec(cur), calc_dec_size(cur.width, cur.is_signed), false);
                 }
             }
         }
@@ -1972,6 +2045,13 @@ void format_display(char default_fmt, bool newline, const char* scope_name,
 
     if (newline) out.push_back('\n');
     std::fwrite(out.data(), 1, out.size(), stdout);
+}
+
+void warn_unhandled_case(const char* file, unsigned line, uint64_t now, const char* scope) noexcept {
+    std::fprintf(stdout,
+                 "WARNING: %s:%u: value is unhandled for priority or unique case statement\n"
+                 "         Time: %llu  Scope: %s\n",
+                 file, line, static_cast<unsigned long long>(now), scope);
 }
 
 uint64_t scale_time_u64(uint64_t now, int scope_units, int design_prec) noexcept {
