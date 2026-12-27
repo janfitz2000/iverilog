@@ -1,0 +1,5 @@
+{
+    "type"          : "normal",
+    "source"        : "tgtcpp_twostate_temp.v",
+    "iverilog-args" : [ "-g2012" ]
+}

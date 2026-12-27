@@ -912,6 +912,9 @@ void DesignIR::rebuild_nexus_metadata() {
             const SignalInfo& s = sigs[sid];
             nx.width = s.width;
             ivl_variable_type_t vt = ivl_signal_data_type(s.sig);
+            // Compiler temporaries take BOOL from one operand (e.g. 32'd77 / v)
+            // but may carry X/Z, so only declared signals make a net 2-state.
+            if (vt == IVL_VT_BOOL && s.is_local) vt = IVL_VT_LOGIC;
             if (vt == IVL_VT_REAL) nx.vtype = IVL_VT_REAL;
             else if (nx.vtype != IVL_VT_REAL && vt == IVL_VT_LOGIC) nx.vtype = IVL_VT_LOGIC;
             else if (nx.vtype == IVL_VT_NO_TYPE) nx.vtype = vt;
