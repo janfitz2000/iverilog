@@ -1135,7 +1135,7 @@ static void emit_stmt_stask(std::ostringstream& os, const std::string& ind,
             decl << "  }\n";
             decl << "  static void monitor_cb_" << mid << "(void* _s) { static_cast<Sim*>(_s)->run_monitor_" << mid << "(); }\n";
             g.monitor_decls.push_back(decl.str());
-            os << ind << "monitor_first = true; monitor_on = true; monitor_flush_once = false; monitor_hash_fn = monitor_hash_cb_" << mid << "; sched.monitor_hook = monitor_cb_" << mid << ";\n";
+            os << ind << "monitor_first = true; monitor_flush_once = true; monitor_hash_fn = monitor_hash_cb_" << mid << "; sched.monitor_hook = monitor_cb_" << mid << ";\n";
             return;
         }
     }
