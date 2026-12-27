@@ -1933,3 +1933,4 @@ tgtcpp_release_assign		vvp_tests/tgtcpp_release_assign.json
 tgtcpp_signed_delay		vvp_tests/tgtcpp_signed_delay.json
 tgtcpp_init_select_event	vvp_tests/tgtcpp_init_select_event.json
 tgtcpp_delayed_initial		vvp_tests/tgtcpp_delayed_initial.json
+tgtcpp_real_negzero		vvp_tests/tgtcpp_real_negzero.json

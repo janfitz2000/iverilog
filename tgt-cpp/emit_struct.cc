@@ -795,6 +795,9 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             if (!opt.nex_events[nx.id].empty()) {
                 if (!is_real) {
                     out.line("uint8_t _ob = (%s).bit0(), _nb = (%s).bit0();", old_expr, new_expr);
+                } else {
+                    // -0.0 to 0.0 is stored, but is not a change that wakes anyone.
+                    out.line("if (%s != %s) {", old_expr, new_expr);
                 }
                 for (const auto& ew : opt.nex_events[nx.id]) {
                     switch (ew.kind) {
@@ -812,6 +815,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                             break;
                     }
                 }
+                if (is_real) out.line("}");
             }
             // Structural FFs
             for (int32_t fid : opt.nex_ff_clk[nx.id]) {
