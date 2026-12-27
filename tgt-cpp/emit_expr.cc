@@ -121,6 +121,13 @@ static std::string pad_expr(const std::string& expr_str, unsigned from_w, unsign
            std::to_string(to_w) + ">(" + expr_str + ")";
 }
 
+// A 32-bit system function argument, converted the way vpiIntVal does it:
+// signed operands are sign extended, wide ones truncated, X/Z bits read as 0.
+static std::string int_arg_expr(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_id, int32_t cur_func_scope) {
+    std::string av = emit_expr_vec4(ir, ex, cur_scope_id, cur_func_scope);
+    return "uint32_t((" + pad_expr(av, ivl_expr_width(ex), 32, ivl_expr_signed(ex) != 0) + ").to_u64())";
+}
+
 std::string emit_expr_real(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_id, int32_t cur_func_scope) {
     if (!ex) return "0.0";
     ivl_variable_type_t vt = ivl_expr_value(ex);
@@ -231,7 +238,7 @@ std::string emit_expr_real(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                            "if (!std::isfinite(_d)) return 0.0; "
                            "return double(int32_t(int64_t(std::round(_d)))); })()";
                 }
-                return emit_expr_real(ir, a0, cur_scope_id, cur_func_scope);
+                return "double(int32_t(" + int_arg_expr(ir, a0, cur_scope_id, cur_func_scope) + "))";
             }
             if (std::strcmp(name, "$bitstoreal") == 0 && ivl_expr_parms(ex) == 1) {
                 std::string arg = emit_expr_vec4(ir, ivl_expr_parm(ex, 0), cur_scope_id, cur_func_scope);
@@ -685,20 +692,17 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                 return pad_expr("ivl_rt::Vec4<32>::from_u64(ivl_rt::verilog_urandom(nullptr))", 32, ew, false);
             }
             if (std::strcmp(name, "$urandom_range") == 0) {
-                if (ivl_expr_parms(ex) == 1) {
-                    std::string a0 = emit_expr_vec4(ir, ivl_expr_parm(ex, 0), cur_scope_id, cur_func_scope);
-                    return pad_expr("ivl_rt::Vec4<32>::from_u64(ivl_rt::verilog_urandom_range(uint32_t((" + a0 + ").to_u64()), 0U))", 32, ew, false);
-                }
-                if (ivl_expr_parms(ex) >= 2) {
-                    std::string a0 = emit_expr_vec4(ir, ivl_expr_parm(ex, 0), cur_scope_id, cur_func_scope);
-                    std::string a1 = emit_expr_vec4(ir, ivl_expr_parm(ex, 1), cur_scope_id, cur_func_scope);
-                    return pad_expr("ivl_rt::Vec4<32>::from_u64(ivl_rt::verilog_urandom_range(uint32_t((" + a0 + ").to_u64()), uint32_t((" + a1 + ").to_u64())))", 32, ew, false);
+                if (ivl_expr_parms(ex) >= 1) {
+                    std::string a0 = int_arg_expr(ir, ivl_expr_parm(ex, 0), cur_scope_id, cur_func_scope);
+                    std::string a1 = ivl_expr_parms(ex) >= 2
+                        ? int_arg_expr(ir, ivl_expr_parm(ex, 1), cur_scope_id, cur_func_scope) : "0U";
+                    return pad_expr("ivl_rt::Vec4<32>::from_u64(ivl_rt::verilog_urandom_range(" + a0 + ", " + a1 + "))", 32, ew, false);
                 }
             }
             if (std::strcmp(name, "$dist_uniform") == 0 && ivl_expr_parms(ex) == 3) {
                 ivl_expr_t a0 = ivl_expr_parm(ex, 0);
-                std::string a1 = emit_expr_vec4(ir, ivl_expr_parm(ex, 1), cur_scope_id, cur_func_scope);
-                std::string a2 = emit_expr_vec4(ir, ivl_expr_parm(ex, 2), cur_scope_id, cur_func_scope);
+                std::string a1 = int_arg_expr(ir, ivl_expr_parm(ex, 1), cur_scope_id, cur_func_scope);
+                std::string a2 = int_arg_expr(ir, ivl_expr_parm(ex, 2), cur_scope_id, cur_func_scope);
                 if (a0 && ivl_expr_type(a0) == IVL_EX_SIGNAL && !ivl_expr_oper1(a0)) {
                     int32_t sid = ir.sig_id_of(ivl_expr_signal(a0));
                     const SignalInfo& si = ir.sigs[sid];
@@ -707,11 +711,11 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                     std::string wr = si.is_auto
                         ? ("wt_S" + std::to_string(ir.scopes[si.scope_id].auto_root_id) + "->v_" + std::to_string(sid) + " = " + sv)
                         : ("set_n" + std::to_string(si.nex_id) + "(" + sv + ")");
-                    return "([&]() { int32_t _s = int32_t((" + rd + ").to_u64()); int32_t _st = int32_t((" + a1 + ").to_i64_signed()); int32_t _en = int32_t((" + a2 + ").to_i64_signed()); int32_t _r = ivl_rt::verilog_dist_uniform(&_s, _st, _en); " +
+                    return "([&]() { int32_t _s = int32_t((" + rd + ").to_u64()); int32_t _st = int32_t(" + a1 + "); int32_t _en = int32_t(" + a2 + "); int32_t _r = ivl_rt::verilog_dist_uniform(&_s, _st, _en); " +
                            wr + "; return " + pad_expr("ivl_rt::Vec4<32>::from_u64(uint32_t(_r))", 32, ew, true) + "; })()";
                 }
                 std::string av = emit_expr_vec4(ir, a0, cur_scope_id, cur_func_scope);
-                return "([&]() { int32_t _s = int32_t((" + av + ").to_u64()); int32_t _st = int32_t((" + a1 + ").to_i64_signed()); int32_t _en = int32_t((" + a2 + ").to_i64_signed()); int32_t _r = ivl_rt::verilog_dist_uniform(&_s, _st, _en); return " +
+                return "([&]() { int32_t _s = int32_t((" + av + ").to_u64()); int32_t _st = int32_t(" + a1 + "); int32_t _en = int32_t(" + a2 + "); int32_t _r = ivl_rt::verilog_dist_uniform(&_s, _st, _en); return " +
                        pad_expr("ivl_rt::Vec4<32>::from_u64(uint32_t(_r))", 32, ew, true) + "; })()";
             }
             if (std::strcmp(name, "$test$plusargs") == 0 && ivl_expr_parms(ex) == 1) {
@@ -722,18 +726,14 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
             if (std::strcmp(name, "$clog2") == 0 && ivl_expr_parms(ex) == 1) {
                 ivl_expr_t a0 = ivl_expr_parm(ex, 0);
                 std::string av = emit_expr_vec4(ir, a0, cur_scope_id, cur_func_scope);
-                unsigned aw = ivl_expr_width(a0);
-                return "([&]() { auto _v = " + av + "; "
-                       "if constexpr (" + std::to_string(aw) + " <= 64) return " + vec4_type(ew) +
-                       "::from_u64(ivl_rt::verilog_clog2(&_v.a, &_v.b, " + std::to_string(aw) + ")); "
-                       "else return " + vec4_type(ew) + "::from_u64(ivl_rt::verilog_clog2(_v.a, _v.b, " +
-                       std::to_string(aw) + ")); })()";
+                return pad_expr("ivl_rt::vec4_clog2(" + av + ")", 32, ew, true);
             }
             if (std::strcmp(name, "$rtoi") == 0 && ivl_expr_parms(ex) == 1) {
                 std::string rv = emit_expr_real(ir, ivl_expr_parm(ex, 0), cur_scope_id, cur_func_scope);
                 return "([&]() -> " + vec4_type(ew) + " { double _d = (" + rv + "); "
                        "if (!std::isfinite(_d)) return " + vec4_type(ew) + "::all_x(); "
-                       "uint64_t _u = (_d >= 0.0) ? uint64_t(_d) : (0ULL - uint64_t(-_d)); "
+                       "double _m = std::fabs(_d); uint64_t _u = (_m < 18446744073709551616.0) ? uint64_t(_m) : 0ULL; "
+                       "if (_d < 0.0) _u = 0ULL - _u; "
                        "return " + vec4_type(ew) + "::from_u64(_u); })()";
             }
             if (std::strcmp(name, "$realtobits") == 0 && ivl_expr_parms(ex) == 1) {

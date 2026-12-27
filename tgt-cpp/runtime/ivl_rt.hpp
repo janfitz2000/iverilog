@@ -2095,6 +2095,13 @@ uint32_t verilog_urandom_range(uint32_t maxval, uint32_t minval) noexcept;
 int32_t verilog_dist_uniform(int32_t* seed, int32_t start, int32_t end) noexcept;
 uint32_t verilog_clog2(const uint64_t* a, const uint64_t* b, uint32_t width) noexcept;
 
+template <unsigned W>
+inline Vec4<32> vec4_clog2(const Vec4<W>& v) noexcept {
+    if (v.has_xz()) return Vec4<32>::all_x();
+    if constexpr (W <= 64) return Vec4<32>::from_u64(verilog_clog2(&v.a, &v.b, W));
+    else return Vec4<32>::from_u64(verilog_clog2(v.a, v.b, W));
+}
+
 } // namespace ivl_rt
 
 #endif // IVL_RT_HPP
