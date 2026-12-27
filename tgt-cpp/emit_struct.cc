@@ -608,6 +608,9 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             out.line("%s n%d = %s::%s();", vt.c_str(), nx.id, vt.c_str(), init_fn);
             if (nx.store_vec8) {
                 out.line("ivl_rt::Vec8<%u> s8_%d = ivl_rt::Vec8<%u>::all_z();", nx.width, nx.id, nx.width);
+                if (nx.is_forced) {
+                    out.line("ivl_rt::Vec8<%u> us8_%d = ivl_rt::Vec8<%u>::all_z();", nx.width, nx.id, nx.width);
+                }
             }
             if (nx.is_forced) {
                 unsigned nw = (nx.width + 63) / 64;
@@ -826,7 +829,32 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
         out.indent--;
         out.line("}");
 
-        if (!is_real && nx.store_vec8) {
+        const bool forced_s8 = !is_real && nx.is_forced && nx.store_vec8;
+        if (forced_s8) {
+            // A forced bit is driven strong; us8_ keeps what the drivers give.
+            out.line("void force_s8_%d() {", nx.id);
+            out.indent++;
+            out.line("auto _e = us8_%d;", nx.id);
+            out.line("for (unsigned _i = 0; _i < %u; ++_i) if ((fmask_%d[_i >> 6] >> (_i & 63)) & 1) "
+                     "_e.s[_i] = ivl_rt::make_scalar8(fval_%d.get_bit(_i), 6, 6);", nx.width, nx.id, nx.id);
+            out.line("if (_e.eeq(s8_%d)) return;", nx.id);
+            out.line("s8_%d = _e;", nx.id);
+            for (int32_t tid : opt.nex_comb_fanout[nx.id]) {
+                out.line("mark_comb_dirty(%d);", tid);
+            }
+            for (int32_t did : opt.nex_delayed_fanout[nx.id]) {
+                out.line("mark_del_dirty(%d);", did);
+            }
+            out.indent--;
+            out.line("}");
+            out.line("void set_s8_%d(const ivl_rt::Vec8<%u>& _v8) {", nx.id, nx.width);
+            out.indent++;
+            out.line("us8_%d = _v8;", nx.id);
+            out.line("force_s8_%d();", nx.id);
+            out.line("set_n%d(_v8.reduce4());", nx.id);
+            out.indent--;
+            out.line("}");
+        } else if (!is_real && nx.store_vec8) {
             out.line("void set_s8_%d(const ivl_rt::Vec8<%u>& _v8) {", nx.id, nx.width);
             out.indent++;
             out.line("bool _s8chg = !_v8.eeq(s8_%d);", nx.id);
@@ -873,6 +901,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
                 out.line("ivl_rt::part_assign<PW>(fval_%d, _off, false, _fv);", nx.id);
             }
             out.line("ivl_rt::set_force_mask_bits<%u>(fmask_%d, _off, PW, true);", nx.width, nx.id);
+            if (forced_s8) out.line("force_s8_%d();", nx.id);
             out.line("auto _eff = ivl_rt::apply_force_mask(unf_%d, fval_%d, fmask_%d);", nx.id, nx.id, nx.id);
             out.line("if (_eff.eeq(n%d)) return;", nx.id);
             out.line("auto _ov = n%d; n%d = _eff;", nx.id, nx.id);
@@ -889,6 +918,7 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             out.indent--;
             out.line("}");
             out.line("ivl_rt::set_force_mask_bits<%u>(fmask_%d, _off, _pw, false);", nx.width, nx.id);
+            if (forced_s8) out.line("force_s8_%d();", nx.id);
             out.line("auto _eff = ivl_rt::apply_force_mask(unf_%d, fval_%d, fmask_%d);", nx.id, nx.id, nx.id);
             out.line("if (_eff.eeq(n%d)) return;", nx.id);
             out.line("auto _ov = n%d; n%d = _eff;", nx.id, nx.id);
