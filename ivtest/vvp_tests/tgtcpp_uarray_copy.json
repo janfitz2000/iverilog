@@ -1,0 +1,5 @@
+{
+    "type" : "normal",
+    "source" : "tgtcpp_uarray_copy.v",
+    "iverilog-args" : [ "-g2012" ]
+}

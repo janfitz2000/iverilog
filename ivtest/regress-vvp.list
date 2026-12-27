@@ -1931,3 +1931,4 @@ tgtcpp_twostate_temp		vvp_tests/tgtcpp_twostate_temp.json
 tgtcpp_clog2		vvp_tests/tgtcpp_clog2.json
 tgtcpp_func_output_args	vvp_tests/tgtcpp_func_output_args.json
 tgtcpp_ufunc_init	vvp_tests/tgtcpp_ufunc_init.json
+tgtcpp_uarray_copy	vvp_tests/tgtcpp_uarray_copy.json
