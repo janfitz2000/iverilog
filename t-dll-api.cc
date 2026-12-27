@@ -2505,13 +2505,13 @@ extern "C" ivl_scope_t ivl_recrem_scope(ivl_recrem_t check)
 extern "C" unsigned ivl_scope_events(ivl_scope_t net)
 {
       assert(net);
-      return net->nevent_;
+      return net->event_.size();
 }
 
 extern "C" ivl_event_t ivl_scope_event(ivl_scope_t net, unsigned idx)
 {
       assert(net);
-      assert(idx < net->nevent_);
+      assert(idx < net->event_.size());
       return net->event_[idx];
 }
 
@@ -2577,26 +2577,26 @@ extern "C" unsigned ivl_scope_lineno(ivl_scope_t net)
 extern "C" unsigned ivl_scope_logs(ivl_scope_t net)
 {
       assert(net);
-      return net->nlog_;
+      return net->log_.size();
 }
 
 extern "C" ivl_net_logic_t ivl_scope_log(ivl_scope_t net, unsigned idx)
 {
       assert(net);
-      assert(idx < net->nlog_);
+      assert(idx < net->log_.size());
       return net->log_[idx];
 }
 
 extern "C" unsigned ivl_scope_lpms(ivl_scope_t net)
 {
       assert(net);
-      return net->nlpm_;
+      return net->lpm_.size();
 }
 
 extern "C" ivl_lpm_t ivl_scope_lpm(ivl_scope_t net, unsigned idx)
 {
       assert(net);
-      assert(idx < net->nlpm_);
+      assert(idx < net->lpm_.size());
       return net->lpm_[idx];
 }
 

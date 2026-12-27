@@ -210,6 +210,9 @@ ivl_scope_t dll_target::find_scope(ivl_design_s &des, const NetScope*cur)
 
 ivl_scope_t dll_target::lookup_scope_(const NetScope*cur)
 {
+      auto it = scope_map_.find(cur);
+      if (it != scope_map_.end())
+	    return it->second;
       return find_scope(des_, cur);
 }
 
@@ -350,51 +353,17 @@ static void nexus_switch_add(ivl_nexus_t nex, ivl_switch_t net, unsigned pin)
 
 void scope_add_logic(ivl_scope_t scope, ivl_net_logic_t net)
 {
-      if (scope->nlog_ == 0) {
-	    scope->nlog_ = 1;
-	    scope->log_ = static_cast<ivl_net_logic_t*>(malloc(sizeof(ivl_net_logic_t)));
-	    scope->log_[0] = net;
-
-      } else {
-	    scope->nlog_ += 1;
-	    scope->log_ = static_cast<ivl_net_logic_t*>
-	                  (realloc(scope->log_, scope->nlog_*sizeof(ivl_net_logic_t)));
-	    scope->log_[scope->nlog_-1] = net;
-      }
-
+      scope->log_.push_back(net);
 }
 
 void scope_add_event(ivl_scope_t scope, ivl_event_t net)
 {
-      if (scope->nevent_ == 0) {
-	    scope->nevent_ = 1;
-	    scope->event_ = static_cast<ivl_event_t*>(malloc(sizeof(ivl_event_t)));
-	    scope->event_[0] = net;
-
-      } else {
-	    scope->nevent_ += 1;
-	    scope->event_ = static_cast<ivl_event_t*>
-	                    (realloc(scope->event_, scope->nevent_*sizeof(ivl_event_t)));
-	    scope->event_[scope->nevent_-1] = net;
-      }
-
+      scope->event_.push_back(net);
 }
 
 static void scope_add_lpm(ivl_scope_t scope, ivl_lpm_t net)
 {
-      if (scope->nlpm_ == 0) {
-	    assert(scope->lpm_ == 0);
-	    scope->nlpm_ = 1;
-	    scope->lpm_ = static_cast<ivl_lpm_t*>(malloc(sizeof(ivl_lpm_t)));
-	    scope->lpm_[0] = net;
-
-      } else {
-	    assert(scope->lpm_);
-	    scope->nlpm_ += 1;
-	    scope->lpm_   = static_cast<ivl_lpm_t*>
-                            (realloc(scope->lpm_, scope->nlpm_*sizeof(ivl_lpm_t)));
-	    scope->lpm_[scope->nlpm_-1] = net;
-      }
+      scope->lpm_.push_back(net);
 }
 
 static void scope_add_switch(ivl_scope_t scope, ivl_switch_t net)
@@ -543,13 +512,8 @@ void dll_target::add_root(const NetScope *s)
       root_->name_ = name;
       FILE_NAME(root_, s);
       root_->parent = 0;
-      root_->nlog_ = 0;
-      root_->log_ = 0;
-      root_->nevent_ = 0;
-      root_->event_ = 0;
-      root_->nlpm_ = 0;
-      root_->lpm_ = 0;
       root_->def = 0;
+      scope_map_[s] = root_;
       make_scope_parameters(root_, s);
       root_->tname_ = root_->name_;
       root_->time_precision = s->time_precision();
@@ -1291,8 +1255,8 @@ ivl_event_t dll_target::make_lpm_trigger(const NetEvWait*net)
             ivl_scope_t ev_scope = lookup_scope_(ev->scope());
 
             assert(ev_scope);
-            assert(ev_scope->nevent_ > 0);
-            for (unsigned idx = 0;  idx < ev_scope->nevent_; idx += 1) {
+            assert(!ev_scope->event_.empty());
+            for (unsigned idx = 0;  idx < ev_scope->event_.size(); idx += 1) {
                   const char*ename =
                         ivl_event_basename(ev_scope->event_[idx]);
                   if (strcmp(ev->name(), ename) == 0) {
@@ -2479,17 +2443,12 @@ void dll_target::scope(const NetScope*net)
 	    ivl_scope_t scop = new struct ivl_scope_s;
 	    scop->name_ = sname;
 	    FILE_NAME(scop, net);
-	    scop->parent = find_scope(des_, net->parent());
+	    scop->parent = lookup_scope_(net->parent());
 	    assert(scop->parent);
 	    scop->parent->children[net->fullname()] = scop;
 	    scop->parent->child .push_back(scop);
-	    scop->nlog_ = 0;
-	    scop->log_ = 0;
-	    scop->nevent_ = 0;
-	    scop->event_ = 0;
-	    scop->nlpm_ = 0;
-	    scop->lpm_ = 0;
 	    scop->def = 0;
+	    scope_map_[net] = scop;
 	    make_scope_parameters(scop, net);
 	    scop->time_precision = net->time_precision();
 	    scop->time_units = net->time_unit();

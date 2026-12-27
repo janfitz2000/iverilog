@@ -233,9 +233,10 @@ class Link {
       Nexus* find_nexus_() const;
 
     private:
-	// The Nexus uses these to maintain its list of Link
-	// objects. If this link is not connected to anything,
-	// then these pointers are both nil.
+	// The Nexus uses these to maintain its doubly-linked list of Link
+	// objects. If this link is not connected to any nexus, all three
+	// pointers are nil.
+      Link *prev_;
       Link *next_;
       Nexus*nexus_;
 
@@ -464,7 +465,9 @@ class Nexus {
       void t_cookie(ivl_nexus_t) const;
 
     private:
-      Link*list_;
+      Link*head_;
+      Link*tail_;
+      unsigned count_;
       void unlink(Link*);
 
       mutable char* name_; /* Cache the calculated name for the Nexus. */
@@ -5668,6 +5671,7 @@ class Design {
 
 	// List the processes in the design.
       NetProcTop*procs_;
+      NetProcTop*procs_tail_;
       NetProcTop*procs_idx_;
 
 	// List the ANALOG processes in the design.
@@ -5740,20 +5744,14 @@ inline __ObjectPathManip scope_path(const NetObj*obj)
 
 extern std::ostream& operator << (std::ostream&o, __ObjectPathManip);
 
-/*
- * If this link has a nexus_ pointer, then it is the last Link in the
- * list. next_nlink() returns 0 for the last Link.
- */
 inline Link* Link::next_nlink()
 {
-      if (nexus_) return 0;
-      else return next_;
+      return next_;
 }
 
 inline const Link* Link::next_nlink() const
 {
-      if (nexus_) return 0;
-      else return next_;
+      return next_;
 }
 
 inline NetPins*Link::get_obj()

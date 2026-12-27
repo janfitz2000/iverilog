@@ -27,6 +27,7 @@
 # include  "netlist.h"
 # include  <vector>
 # include  <map>
+# include  <unordered_map>
 
 /*
  * The DLL target type loads a named object file to handle the process
@@ -168,6 +169,7 @@ struct dll_target  : public target_t, public expr_scan_t {
       void expr_signal(const NetESignal*) override;
 
       ivl_scope_t lookup_scope_(const NetScope*scope);
+      std::unordered_map<const NetScope*, ivl_scope_t> scope_map_;
 
       ivl_attribute_s* fill_in_attributes(const Attrib*net);
       void switch_attributes(struct ivl_switch_s *obj, const NetNode*net);
@@ -717,14 +719,9 @@ struct ivl_scope_s {
       std::vector<ivl_setuphold_t> setupholds_;
       std::vector<ivl_period_t> periods_;
 
-      unsigned nlog_;
-      ivl_net_logic_t*log_;
-
-      unsigned nevent_;
-      ivl_event_t* event_;
-
-      unsigned nlpm_;
-      ivl_lpm_t* lpm_;
+      std::vector<ivl_net_logic_t> log_;
+      std::vector<ivl_event_t> event_;
+      std::vector<ivl_lpm_t> lpm_;
 
       std::vector<struct ivl_parameter_s> param;
 

@@ -33,85 +33,94 @@ using namespace std;
 
 void Nexus::connect(Link&r)
 {
-      Nexus*r_nexus = r.next_? r.find_nexus_() : NULL;
+      Nexus*r_nexus = r.nexus_;
       if (this == r_nexus)
 	    return;
 
       delete[] name_;
       name_ = 0;
 
-	// Special case: This nexus is empty. Simply copy all the
-	// links of the other nexus to this one, and delete the old
-	// nexus.
-      if (list_ == 0) {
-	    if (r.next_ == 0) {
-		  list_ = &r;
-		  r.next_ = &r;
+	// Special case: This nexus is empty. Simply adopt all the
+	// links of the other nexus and delete the old nexus.
+      if (head_ == 0) {
+	    if (r_nexus == 0) {
+		  head_ = &r;
+		  tail_ = &r;
+		  count_ = 1;
+		  r.prev_ = 0;
+		  r.next_ = 0;
 		  r.nexus_ = this;
 		  driven_ = NO_GUESS;
 	    } else {
 		  driven_ = r_nexus->driven_;
-		  list_ = r_nexus->list_;
-		  list_->nexus_ = this;
-		  r_nexus->list_ = 0;
+		  head_ = r_nexus->head_;
+		  tail_ = r_nexus->tail_;
+		  count_ = r_nexus->count_;
+		  for (Link*cur = head_ ; cur ; cur = cur->next_)
+			cur->nexus_ = this;
+		  r_nexus->head_ = 0;
+		  r_nexus->tail_ = 0;
+		  r_nexus->count_ = 0;
 		  delete r_nexus;
 	    }
 	    return;
       }
 
-	// Special case: The Link is unconnected. Put it at the end of
-	// the current list and move the list_ pointer and nexus_ back
-	// pointer to suit.
-      if (r.next_ == 0) {
+	// Special case: The Link is unconnected. Append at tail in O(1).
+      if (r_nexus == 0) {
 	    if (r.get_dir() != Link::INPUT)
 		  driven_ = NO_GUESS;
 
+	    r.prev_ = tail_;
+	    r.next_ = 0;
 	    r.nexus_ = this;
-	    r.next_ = list_->next_;
-	    list_->next_ = &r;
-	    list_->nexus_ = 0;
-	    list_ = &r;
+	    tail_->next_ = &r;
+	    tail_ = &r;
+	    count_ += 1;
 	    return;
       }
 
       if (r_nexus->driven_ != Vz)
 	    driven_ = NO_GUESS;
 
-	// Splice the list of links from the "tmp" nexus to the end of
-	// this nexus. Adjust the nexus pointers as needed.
-      Link*save_first = list_->next_;
-      list_->next_ = r_nexus->list_->next_;
-      r_nexus->list_->next_ = save_first;
-      list_->nexus_ = 0;
-      list_ = r_nexus->list_;
-      list_->nexus_ = this;
+	// Splice r_nexus onto the end of this nexus and update owners.
+      tail_->next_ = r_nexus->head_;
+      r_nexus->head_->prev_ = tail_;
+      tail_ = r_nexus->tail_;
+      count_ += r_nexus->count_;
+      for (Link*cur = r_nexus->head_ ; cur ; cur = cur->next_)
+	    cur->nexus_ = this;
 
-      r_nexus->list_ = 0;
+      r_nexus->head_ = 0;
+      r_nexus->tail_ = 0;
+      r_nexus->count_ = 0;
       delete r_nexus;
 }
 
 void connect(Link&l, Link&r)
 {
-      Nexus*tmp;
       assert(&l != &r);
-	// If either the l or r link already are part of a Nexus, then
-	// re-use that nexus. Go through some effort so that we are
-	// not gratuitously creating Nexus object.
-      if (l.next_ && (tmp=l.find_nexus_())) {
-	    connect(tmp, r);
-      } else if (r.next_ && (tmp=r.find_nexus_())) {
-	    connect(tmp, l);
+      if (l.nexus_ && r.nexus_) {
+	    if (l.nexus_ == r.nexus_)
+		  return;
+	      // Small-to-large merge keeps total owner updates O(N log N).
+	    if (l.nexus_->count_ >= r.nexus_->count_)
+		  l.nexus_->connect(r);
+	    else
+		  r.nexus_->connect(l);
+      } else if (l.nexus_) {
+	    l.nexus_->connect(r);
+      } else if (r.nexus_) {
+	    r.nexus_->connect(l);
       } else {
-	      // No existing Nexus (both links are so far unconnected)
-	      // so start one.
-	    tmp = new Nexus(l);
+	    Nexus*tmp = new Nexus(l);
 	    tmp->connect(r);
       }
 }
 
 Link::Link()
 : dir_(PASSIVE), drive0_(IVL_DR_STRONG), drive1_(IVL_DR_STRONG),
-  next_(0), nexus_(0)
+  prev_(0), next_(0), nexus_(0)
 {
       node_ = 0;
       pin_zero_ = true;
@@ -119,39 +128,32 @@ Link::Link()
 
 Link::~Link()
 {
-      if (next_) {
-	    Nexus*tmp = nexus();
+      if (nexus_) {
+	    Nexus*tmp = nexus_;
 	    tmp->unlink(this);
-	    if (tmp->list_ == 0)
+	    if (tmp->head_ == 0)
 		  delete tmp;
       }
 }
 
 Nexus* Link::find_nexus_() const
 {
-      assert(next_);
-      if (nexus_) return nexus_;
-      for (const Link*cur = next_ ; cur != this ; cur = cur->next_) {
-	    if (cur->nexus_) return cur->nexus_;
-      }
-      return 0;
+      assert(nexus_);
+      return nexus_;
 }
 
 Nexus* Link::nexus()
 {
-      if (next_ == 0) {
-	    assert(nexus_ == 0);
-	    Nexus*tmp = new Nexus(*this);
-	    return tmp;
+      if (nexus_ == 0) {
+	    return new Nexus(*this);
       }
 
-      return find_nexus_();
+      return nexus_;
 }
 
 const Nexus* Link::nexus() const
 {
-      if (next_ == 0) return 0;
-      return find_nexus_();
+      return nexus_;
 }
 
 void Link::set_dir(DIR d)
@@ -223,30 +225,17 @@ bool Link::is_equal(const Link&that) const
 
 bool Link::is_linked() const
 {
-      if (next_ == 0)
-	    return false;
-      if (next_ == this)
-	    return false;
-
-      return true;
+      return next_ != 0 || prev_ != 0;
 }
 
 bool Link::is_linked(const Link&that) const
 {
-	// If this or that link is linked to nothing, then they cannot
-	// be linked to each other.
-      if (! this->is_linked())
+      if (this == &that)
 	    return false;
-      if (! that.is_linked())
+      if (! this->is_linked() || ! that.is_linked())
 	    return false;
 
-      const Link*cur = next_;
-      while (cur != this) {
-	    if (cur == &that) return true;
-	    cur = cur->next_;
-      }
-
-      return false;
+      return nexus_ == that.nexus_;
 }
 
 Nexus::Nexus(Link&that)
@@ -255,20 +244,28 @@ Nexus::Nexus(Link&that)
       driven_ = NO_GUESS;
       t_cookie_ = 0;
 
-      if (that.next_ == 0) {
-	    list_ = &that;
-	    that.next_ = &that;
+      if (that.nexus_ == 0) {
+	    head_ = &that;
+	    tail_ = &that;
+	    count_ = 1;
+	    that.prev_ = 0;
+	    that.next_ = 0;
 	    that.nexus_ = this;
 	    driven_ = NO_GUESS;
 
       } else {
-	    Nexus*tmp = that.find_nexus_();
-	    list_ = tmp->list_;
-	    list_->nexus_ = this;
+	    Nexus*tmp = that.nexus_;
+	    head_ = tmp->head_;
+	    tail_ = tmp->tail_;
+	    count_ = tmp->count_;
 	    driven_ = tmp->driven_;
 	    name_ = tmp->name_;
+	    for (Link*cur = head_ ; cur ; cur = cur->next_)
+		  cur->nexus_ = this;
 
-	    tmp->list_ = 0;
+	    tmp->head_ = 0;
+	    tmp->tail_ = 0;
+	    tmp->count_ = 0;
 	    tmp->name_ = 0;
 	    delete tmp;
       }
@@ -276,7 +273,7 @@ Nexus::Nexus(Link&that)
 
 Nexus::~Nexus()
 {
-      assert(list_ == 0);
+      assert(head_ == 0 && tail_ == 0 && count_ == 0);
       delete[] name_;
 }
 
@@ -389,72 +386,44 @@ void Nexus::unlink(Link*that)
       name_ = 0;
 
       assert(that);
+      assert(that->nexus_ == this);
 
-	// Special case: the Link is the only link in the nexus. In
-	// this case, the unlink is trivial. Also clear the Nexus
-	// pointers.
-      if (that->next_ == that) {
-	    assert(that->nexus_ == this);
-	    assert(list_ == that);
-	    list_ = 0;
+      if (that->prev_)
+	    that->prev_->next_ = that->next_;
+      else
+	    head_ = that->next_;
+
+      if (that->next_)
+	    that->next_->prev_ = that->prev_;
+      else
+	    tail_ = that->prev_;
+
+      count_ -= 1;
+
+	// If the nexus is now empty or the removed link was a driver,
+	// cancel the cached driven value guess.
+      if (head_ == 0 || that->get_dir() != Link::INPUT)
 	    driven_ = NO_GUESS;
-	    that->nexus_ = 0;
-	    that->next_ = 0;
-	    return;
-      }
 
-	// If the link I'm removing was a driver for this nexus, then
-	// cancel my guess of the driven value.
-      if (that->get_dir() != Link::INPUT)
-	    driven_ = NO_GUESS;
-
-	// Look for the Link that points to "that". We know that there
-	// will be one because the list is a circle. When we find the
-	// prev pointer, then remove that from the list.
-      Link*prev = list_;
-      while (prev->next_ != that)
-	    prev = prev->next_;
-
-      prev->next_ = that->next_;
-
-	// If "that" was the last item in the list, then change the
-	// list_ pointer to point to the new end of the list.
-      if (list_ == that) {
-	    assert(that->nexus_ == this);
-	    list_ = prev;
-	    list_->nexus_ = this;
-      }
-
-      that->nexus_ = 0;
+      that->prev_ = 0;
       that->next_ = 0;
+      that->nexus_ = 0;
 }
 
 Link* Nexus::first_nlink()
 {
-      if (list_) return list_->next_;
-      else return 0;
+      return head_;
 }
 
 const Link* Nexus::first_nlink() const
 {
-      if (list_) return list_->next_;
-      else return 0;
+      return head_;
 }
 
-/*
- * The t_cookie can be set exactly once. This attaches an ivl_nexus_t
- * object to the Nexus, and causes the Link list to be marked up for
- * efficient use by the code generator. The change is to give all the
- * links a valid nexus_ pointer. This breaks most of the other
- * methods, but they are not used during code generation.
-*/
 void Nexus::t_cookie(ivl_nexus_t val) const
 {
       assert(val && !t_cookie_);
       t_cookie_ = val;
-
-      for (Link*cur = list_->next_ ; cur->nexus_ == 0 ; cur = cur->next_)
-	    cur->nexus_ = const_cast<Nexus*> (this);
 }
 
 unsigned Nexus::vector_width() const

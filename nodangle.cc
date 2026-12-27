@@ -28,6 +28,10 @@
 # include  "functor.h"
 # include  "netlist.h"
 # include  "compiler.h"
+# include  <algorithm>
+# include  <map>
+# include  <utility>
+# include  <vector>
 
 using namespace std;
 
@@ -40,7 +44,39 @@ class nodangle_f  : public functor_t {
       unsigned stotal, etotal;
       bool scontinue, econtinue;
       bool scomplete, ecomplete;
+
+      typedef pair<NetEvProbe::edge_t, vector<const Nexus*> > probe_key_t;
+      typedef vector<probe_key_t> event_key_t;
+      map<event_key_t, NetEvent*> static_events;
+      map<pair<const NetScope*, event_key_t>, NetEvent*> auto_events;
 };
+
+static bool build_event_key(const NetEvent*ev, nodangle_f::event_key_t&key)
+{
+      unsigned nprobe = ev->nprobe();
+      if (nprobe == 0)
+	    return false;
+
+      key.clear();
+      key.reserve(nprobe);
+      for (unsigned idx = 0 ; idx < nprobe ; idx += 1) {
+	    const NetEvProbe*pr = ev->probe(idx);
+	    unsigned npins = pr->pin_count();
+	    if (npins == 0)
+		  return false;
+	    vector<const Nexus*> pins;
+	    pins.reserve(npins);
+	    for (unsigned p = 0 ; p < npins ; p += 1) {
+		  const Link&lnk = pr->pin(p);
+		  if (!lnk.is_linked())
+			return false;
+		  pins.push_back(lnk.nexus());
+	    }
+	    key.push_back(make_pair(pr->edge(), std::move(pins)));
+      }
+      sort(key.begin(), key.end());
+      return true;
+}
 
 void nodangle_f::event(Design*, NetEvent*ev)
 {
@@ -115,16 +151,49 @@ void nodangle_f::event(Design*, NetEvent*ev)
                   }
             }
 
-              /* Try to find all the events that are similar to me, and
-                 replace their references with references to me. */
-            list<NetEvent*> match;
-            ev->find_similar_event(match);
-            for (list<NetEvent*>::iterator idx = match.begin()
-                       ; idx != match.end() ; ++ idx ) {
+            event_key_t key;
+            if (!build_event_key(ev, key))
+                  return;
 
-                  NetEvent*tmp = *idx;
-                  assert(tmp != ev);
-		  tmp ->replace_event(ev);
+            if (!ev->scope()->is_auto()) {
+                  map<event_key_t, NetEvent*>::iterator it = static_events.find(key);
+                  if (it != static_events.end()) {
+                        NetEvent*canonical = it->second;
+                        if (canonical != ev) {
+                              ev->replace_event(canonical);
+                              if ((ev->nwait() + ev->ntrig() + ev->nexpr()) == 0) {
+                                    delete ev;
+                                    etotal += 1;
+                              }
+                        }
+                  } else {
+                        static_events[std::move(key)] = ev;
+                  }
+            } else {
+                  map<event_key_t, NetEvent*>::iterator sit = static_events.find(key);
+                  if (sit != static_events.end()) {
+                        NetEvent*canonical = sit->second;
+                        ev->replace_event(canonical);
+                        if ((ev->nwait() + ev->ntrig() + ev->nexpr()) == 0) {
+                              delete ev;
+                              etotal += 1;
+                        }
+                        return;
+                  }
+                  pair<const NetScope*, event_key_t> akey(ev->scope(), std::move(key));
+                  map<pair<const NetScope*, event_key_t>, NetEvent*>::iterator ait = auto_events.find(akey);
+                  if (ait != auto_events.end()) {
+                        NetEvent*canonical = ait->second;
+                        if (canonical != ev) {
+                              ev->replace_event(canonical);
+                              if ((ev->nwait() + ev->ntrig() + ev->nexpr()) == 0) {
+                                    delete ev;
+                                    etotal += 1;
+                              }
+                        }
+                  } else {
+                        auto_events[std::move(akey)] = ev;
+                  }
             }
       }
 }

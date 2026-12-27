@@ -42,7 +42,7 @@
 using namespace std;
 
 Design:: Design()
-    : errors(0), nodes_(0), procs_(0), aprocs_(0)
+    : errors(0), nodes_(0), procs_(0), procs_tail_(0), aprocs_(0)
 {
       branches_ = 0;
       procs_idx_ = 0;
@@ -1205,6 +1205,8 @@ void Design::add_process(NetProcTop*pro)
 {
       pro->next_ = procs_;
       procs_ = pro;
+      if (procs_tail_ == 0)
+	    procs_tail_ = pro;
 }
 
 void Design::add_process_first(NetProcTop*pro)
@@ -1214,12 +1216,11 @@ void Design::add_process_first(NetProcTop*pro)
       pro->next_ = 0;
       if (procs_ == 0) {
 	    procs_ = pro;
+	    procs_tail_ = pro;
 	    return;
       }
-      NetProcTop*cur = procs_;
-      while (cur->next_)
-	    cur = cur->next_;
-      cur->next_ = pro;
+      procs_tail_->next_ = pro;
+      procs_tail_ = pro;
 }
 
 void Design::add_process(NetAnalogTop*pro)
@@ -1232,6 +1233,8 @@ void Design::delete_process(NetProcTop*top)
       assert(top);
       if (procs_ == top) {
 	    procs_ = top->next_;
+	    if (procs_tail_ == top)
+		  procs_tail_ = 0;
 
       } else {
 	    NetProcTop*cur = procs_;
@@ -1241,6 +1244,8 @@ void Design::delete_process(NetProcTop*top)
 	    }
 
 	    cur->next_ = top->next_;
+	    if (procs_tail_ == top)
+		  procs_tail_ = cur;
       }
 
       if (procs_idx_ == top)

@@ -154,7 +154,7 @@ verinum::V Nexus::driven_value() const
 	    break;
       }
 
-      const Link*cur = list_;
+      const Link*cur;
 
       verinum::V val = verinum::Vz;
 
@@ -209,7 +209,7 @@ verinum::V Nexus::driven_value() const
 
 verinum Nexus::driven_vector() const
 {
-      const Link*cur = list_;
+      const Link*cur;
 
       verinum val;
       verinum pval;

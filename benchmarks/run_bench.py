@@ -36,6 +36,9 @@ def run_timed(cmd, cwd, runs):
 def run_suite(prefix, bench_dir, runs, scale_sizes):
     ivl = os.path.join(prefix, "bin", "iverilog")
     vvp = os.path.join(prefix, "bin", "vvp")
+    lib_dir = os.path.join(prefix, "lib", "ivl")
+    ivl_base = [ivl, "-B", lib_dir]
+    vvp_base = [vvp, "-M", lib_dir]
     results = {}
 
     with tempfile.TemporaryDirectory(prefix="ivl_bench_") as tmpdir:
@@ -48,8 +51,8 @@ def run_suite(prefix, bench_dir, runs, scale_sizes):
         for name, src in core_specs:
             vvp_out = os.path.join(tmpdir, f"{name}.vvp")
             src_path = os.path.join(bench_dir, src)
-            comp = run_timed([ivl, "-o", vvp_out, src_path], cwd=bench_dir, runs=runs)
-            sim = run_timed([vvp, vvp_out], cwd=tmpdir, runs=runs)
+            comp = run_timed(ivl_base + ["-o", vvp_out, src_path], cwd=bench_dir, runs=runs)
+            sim = run_timed(vvp_base + [vvp_out], cwd=tmpdir, runs=runs)
             results[name] = {
                 "compile_s": comp["median_s"],
                 "sim_s": sim["median_s"],
@@ -60,18 +63,18 @@ def run_suite(prefix, bench_dir, runs, scale_sizes):
         # Waveform dump benchmarks (CYCLES=10000)
         wave_src = os.path.join(bench_dir, "05_waveform_dump.v")
         vvp_nodump = os.path.join(tmpdir, "05_nodump.vvp")
-        subprocess.run([ivl, "-DCYCLES=10000", "-o", vvp_nodump, wave_src], cwd=bench_dir, check=True)
-        sim_none = run_timed([vvp, vvp_nodump], cwd=tmpdir, runs=runs)
+        subprocess.run(ivl_base + ["-DCYCLES=10000", "-o", vvp_nodump, wave_src], cwd=bench_dir, check=True)
+        sim_none = run_timed(vvp_base + [vvp_nodump], cwd=tmpdir, runs=runs)
         results["05_wave_none"] = {"sim_s": sim_none["median_s"], "stdout": sim_none["stdout"], "file_bytes": 0}
 
         for mode, flag, ext in [("vcd", None, "vcd"), ("fst", "-fst", "fst"), ("lxt2", "-lxt2", "lxt2")]:
             dump_path = os.path.join(tmpdir, f"05_wave.{ext}")
             vvp_w = os.path.join(tmpdir, f"05_{mode}.vvp")
             subprocess.run(
-                [ivl, "-DCYCLES=10000", "-DDUMP_WAVE", f'-DDUMP_FILE="{dump_path}"', "-o", vvp_w, wave_src],
+                ivl_base + ["-DCYCLES=10000", "-DDUMP_WAVE", f'-DDUMP_FILE="{dump_path}"', "-o", vvp_w, wave_src],
                 cwd=bench_dir, check=True
             )
-            cmd = [vvp, vvp_w] + ([flag] if flag else [])
+            cmd = vvp_base + [vvp_w] + ([flag] if flag else [])
             sim = run_timed(cmd, cwd=tmpdir, runs=runs)
             fsize = os.path.getsize(dump_path) if os.path.exists(dump_path) else 0
             results[f"05_wave_{mode}"] = {
@@ -86,8 +89,8 @@ def run_suite(prefix, bench_dir, runs, scale_sizes):
             src0 = os.path.join(tmpdir, f"06_scale_{n}.v")
             vvp0 = os.path.join(tmpdir, f"06_scale_{n}.vvp")
             subprocess.run([sys.executable, gen_script, str(n), src0, "0"], cwd=bench_dir, check=True)
-            comp = run_timed([ivl, "-o", vvp0, src0], cwd=tmpdir, runs=runs)
-            parse = run_timed([vvp, vvp0], cwd=tmpdir, runs=runs)
+            comp = run_timed(ivl_base + ["-o", vvp0, src0], cwd=tmpdir, runs=runs)
+            parse = run_timed(vvp_base + [vvp0], cwd=tmpdir, runs=runs)
             results[f"06_scale_{n}"] = {
                 "compile_s": comp["median_s"],
                 "parse_s": parse["median_s"],
