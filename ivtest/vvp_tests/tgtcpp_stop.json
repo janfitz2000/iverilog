@@ -1,0 +1,7 @@
+{
+    "type"   : "normal",
+    "source" : "tgtcpp_stop.v",
+    "gold"   : "tgtcpp_stop",
+    "iverilog-args" : [ "-g2012" ],
+    "vvp-args" : [ "-n" ]
+}

@@ -1174,39 +1174,42 @@ static void emit_stmt_stask(std::ostringstream& os, const std::string& ind,
     }
 
     if (std::strcmp(name, "$finish") == 0 || std::strcmp(name, "$stop") == 0) {
-        if (std::strcmp(name, "$finish") == 0) {
-            const char* prec_s = "1ps";
-            switch (ir.time_precision) {
-                case 0:   prec_s = "1s"; break;
-                case -1:  prec_s = "100ms"; break;
-                case -2:  prec_s = "10ms"; break;
-                case -3:  prec_s = "1ms"; break;
-                case -4:  prec_s = "100us"; break;
-                case -5:  prec_s = "10us"; break;
-                case -6:  prec_s = "1us"; break;
-                case -7:  prec_s = "100ns"; break;
-                case -8:  prec_s = "10ns"; break;
-                case -9:  prec_s = "1ns"; break;
-                case -10: prec_s = "100ps"; break;
-                case -11: prec_s = "10ps"; break;
-                case -12: prec_s = "1ps"; break;
-                case -13: prec_s = "100fs"; break;
-                case -14: prec_s = "10fs"; break;
-                case -15: prec_s = "1fs"; break;
-                default:  prec_s = "1ps"; break;
-            }
-            std::string ffile = escape_c_string(ivl_stmt_file(st));
-            unsigned fline = ivl_stmt_lineno(st);
-            if (ivl_stmt_parm_count(st) >= 1 && ivl_stmt_parm(st, 0)) {
-                os << ind << "{ uint64_t _fa = (" << emit_expr_vec4(ir, ivl_stmt_parm(st, 0), cur_scope_id, cur_func_scope)
-                   << ").to_u64(); if (_fa != 0) std::printf(\"%s:%u: $finish(%llu) called at %llu (%s)\\n\", \""
-                   << ffile << "\", " << fline << "U, static_cast<unsigned long long>(_fa), static_cast<unsigned long long>(sched.now), \"" << prec_s << "\"); }\n";
-            } else {
-                os << ind << "std::printf(\"%s:%u: $finish called at %llu (%s)\\n\", \""
-                   << ffile << "\", " << fline << "U, static_cast<unsigned long long>(sched.now), \"" << prec_s << "\");\n";
-            }
+        const char* prec_s = "1ps";
+        switch (ir.time_precision) {
+            case 0:   prec_s = "1s"; break;
+            case -1:  prec_s = "100ms"; break;
+            case -2:  prec_s = "10ms"; break;
+            case -3:  prec_s = "1ms"; break;
+            case -4:  prec_s = "100us"; break;
+            case -5:  prec_s = "10us"; break;
+            case -6:  prec_s = "1us"; break;
+            case -7:  prec_s = "100ns"; break;
+            case -8:  prec_s = "10ns"; break;
+            case -9:  prec_s = "1ns"; break;
+            case -10: prec_s = "100ps"; break;
+            case -11: prec_s = "10ps"; break;
+            case -12: prec_s = "1ps"; break;
+            case -13: prec_s = "100fs"; break;
+            case -14: prec_s = "10fs"; break;
+            case -15: prec_s = "1fs"; break;
+            default:  prec_s = "1ps"; break;
         }
-        os << ind << "sched.finish_req = true; sched.proc_abort = true;\n";
+        std::string at = "\"" + escape_c_string(ivl_stmt_file(st)) + "\", " +
+                         std::to_string(ivl_stmt_lineno(st)) + "U, ";
+        std::string now = std::string("static_cast<unsigned long long>(sched.now), \"") + prec_s + "\");";
+        // The diagnostic level (default 1) is read like vpiIntVal; 0 is silent.
+        if (ivl_stmt_parm_count(st) >= 1 && ivl_stmt_parm(st, 0)) {
+            os << ind << "{ int32_t _fa = int32_t(uint32_t((ivl_rt::pad_s<32>("
+               << emit_expr_vec4(ir, ivl_stmt_parm(st, 0), cur_scope_id, cur_func_scope) << ")).to_u64()));\n";
+            os << ind << "  if (_fa < 0 || _fa > 2) std::printf(\"WARNING: %s:%u: " << name
+               << "(%d) argument must be 0, 1, or 2.\\n\", " << at << "_fa);\n";
+            os << ind << "  if (_fa != 0) std::printf(\"%s:%u: " << name << "(%d) called at %llu (%s)\\n\", "
+               << at << "_fa, " << now << " }\n";
+        } else {
+            os << ind << "std::printf(\"%s:%u: " << name << " called at %llu (%s)\\n\", " << at << now << "\n";
+        }
+        if (std::strcmp(name, "$stop") == 0) os << ind << "sched.stop_now(); sched.proc_abort = true;\n";
+        else os << ind << "sched.finish_req = true; sched.proc_abort = true;\n";
         emit_finish_ret(os, ind, fmode);
         return;
     }
