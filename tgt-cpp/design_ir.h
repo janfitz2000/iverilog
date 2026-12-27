@@ -245,6 +245,7 @@ struct DesignIR {
 private:
     int32_t get_or_add_nex(ivl_nexus_t n);
     void collect_scope(ivl_scope_t sc, int32_t parent_id);
+    void check_array_assign(ivl_statement_t st);
     void prescan_stmt(ivl_statement_t st, int32_t scope_id);
     void prescan_expr(ivl_expr_t ex);
     void rebuild_nexus_metadata();

@@ -37,6 +37,12 @@ struct Sequence {
     std::string wrap(const std::string& body) const;
 };
 
+// Store the value `val` of a function's output or inout formal to the actual
+// argument, a variable or a word of an unpacked array (emit_proc.cc).
+std::string emit_ufunc_copy_out(const DesignIR& ir, ivl_expr_t actual, ivl_signal_t port,
+                                const std::string& val, int32_t cur_scope_id,
+                                int32_t cur_func_scope);
+
 // Expression codegen (emit_expr.cc)
 // Emits a C++ expression evaluating `ex` as Vec4<W> (or double if IVL_VT_REAL).
 // `cur_func_scope` is the scope_id of the enclosing function (if any) so return var reads work.

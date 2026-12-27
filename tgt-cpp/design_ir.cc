@@ -1,4 +1,5 @@
 #include "design_ir.h"
+#include "emit.h"
 
 #include <algorithm>
 #include <cassert>
@@ -173,6 +174,55 @@ static bool stmt_can_suspend_impl(ivl_statement_t st, const DesignIR& ir,
             if (!visited.insert(sc).second) return false;
             return stmt_can_suspend_impl(ivl_scope_def(sc), ir, visited);
         }
+        default:
+            return false;
+    }
+}
+
+// True if the body of function `fsc` can only write its own variables, none of
+// them a ref formal. Passing a ref argument by value is then not observable.
+static bool body_only_writes_locals(ivl_statement_t st, ivl_scope_t fsc) {
+    if (!st) return true;
+    auto pure = [](ivl_expr_t ex) { return !expr_has_side_effect(ex); };
+    switch (ivl_statement_type(st)) {
+        case IVL_ST_NOOP:
+        case IVL_ST_DISABLE:
+        case IVL_ST_ALLOC:
+        case IVL_ST_FREE:
+            return true;
+        case IVL_ST_ASSIGN:
+            for (unsigned i = 0; i < ivl_stmt_lvals(st); ++i) {
+                ivl_signal_t sig = ivl_lval_sig(ivl_stmt_lval(st, i));
+                if (!sig || ivl_signal_port(sig) == IVL_SIP_REF) return false;
+                ivl_scope_t sc = ivl_signal_scope(sig);
+                while (sc && sc != fsc) sc = ivl_scope_parent(sc);
+                if (!sc || !pure(ivl_lval_idx(ivl_stmt_lval(st, i)))) return false;
+            }
+            return pure(ivl_stmt_rval(st));
+        case IVL_ST_BLOCK:
+            for (unsigned i = 0; i < ivl_stmt_block_count(st); ++i)
+                if (!body_only_writes_locals(ivl_stmt_block_stmt(st, i), fsc)) return false;
+            return true;
+        case IVL_ST_CONDIT:
+            return pure(ivl_stmt_cond_expr(st)) && body_only_writes_locals(ivl_stmt_cond_true(st), fsc) &&
+                   body_only_writes_locals(ivl_stmt_cond_false(st), fsc);
+        case IVL_ST_CASE:
+        case IVL_ST_CASEX:
+        case IVL_ST_CASEZ:
+        case IVL_ST_CASER:
+            for (unsigned i = 0; i < ivl_stmt_case_count(st); ++i)
+                if (!body_only_writes_locals(ivl_stmt_case_stmt(st, i), fsc)) return false;
+            return pure(ivl_stmt_cond_expr(st));
+        case IVL_ST_FORLOOP:
+            return pure(ivl_stmt_cond_expr(st)) && body_only_writes_locals(ivl_stmt_init_stmt(st), fsc) &&
+                   body_only_writes_locals(ivl_stmt_sub_stmt(st), fsc) &&
+                   body_only_writes_locals(ivl_stmt_step_stmt(st), fsc);
+        case IVL_ST_WHILE:
+        case IVL_ST_REPEAT:
+        case IVL_ST_DO_WHILE:
+            return pure(ivl_stmt_cond_expr(st)) && body_only_writes_locals(ivl_stmt_sub_stmt(st), fsc);
+        case IVL_ST_FOREVER:
+            return body_only_writes_locals(ivl_stmt_sub_stmt(st), fsc);
         default:
             return false;
     }
@@ -570,6 +620,11 @@ void DesignIR::prescan_expr(ivl_expr_t ex) {
             prescan_expr(ivl_expr_oper1(ex));
             break;
         }
+        case IVL_EX_ARRAY: {
+            int32_t sid = sig_id_of(ivl_expr_signal(ex));
+            if (sid >= 0) sigs[sid].read_in_proc = true;
+            break;
+        }
         case IVL_EX_CONCAT:
         case IVL_EX_UFUNC:
             for (unsigned i = 0; i < ivl_expr_parms(ex); ++i) prescan_expr(ivl_expr_parm(ex, i));
@@ -763,6 +818,37 @@ static bool expr_reads_auto(const DesignIR& ir, ivl_expr_t ex) {
     }
 }
 
+// An assignment to a whole unpacked array is only supported as a copy of
+// another array with the same element type.
+void DesignIR::check_array_assign(ivl_statement_t st) {
+    ivl_lval_t lv = ivl_stmt_lval(st, 0);
+    ivl_signal_t dst = ivl_lval_sig(lv);
+    if (!dst || ivl_signal_dimensions(dst) == 0 || ivl_lval_idx(lv)) return;
+
+    ivl_expr_t rv = ivl_stmt_rval(st);
+    ivl_signal_t src = (rv && ivl_expr_type(rv) == IVL_EX_ARRAY) ? ivl_expr_signal(rv) : nullptr;
+    int32_t did = sig_id_of(dst);
+    int32_t sid = src ? sig_id_of(src) : -1;
+    bool ok = ivl_stmt_lvals(st) == 1 && did >= 0 && sid >= 0 &&
+              (ivl_statement_type(st) == IVL_ST_ASSIGN_NB || ivl_stmt_opcode(st) == 0);
+    if (ok) {
+        const SignalInfo& d = sigs[did];
+        const SignalInfo& s = sigs[sid];
+        ivl_variable_type_t dt = ivl_signal_data_type(dst);
+        ok = d.is_array && s.is_array && d.array_count == s.array_count &&
+             d.width == s.width && d.is_real == s.is_real &&
+             ivl_signal_dimensions(dst) == ivl_signal_dimensions(src) &&
+             (dt == IVL_VT_REAL || dt == IVL_VT_BOOL || dt == IVL_VT_LOGIC);
+        // A non-blocking copy snapshots the whole source array.
+        if (ok && ivl_statement_type(st) == IVL_ST_ASSIGN_NB)
+            ok = uint64_t(d.array_count) * ((d.width + 63) / 64) <= 65536;
+    }
+    if (!ok) {
+        sorry_msg(*this, ivl_stmt_file(st), ivl_stmt_lineno(st),
+                  "this whole unpacked array assignment is not supported in tgt-cpp yet");
+    }
+}
+
 void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
     if (!st || errors > 0) return;
     ivl_statement_type_t stype = ivl_statement_type(st);
@@ -774,7 +860,9 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
             bool is_f = (stype == IVL_ST_FORCE || stype == IVL_ST_RELEASE);
             for (unsigned i = 0; i < ivl_stmt_lvals(st); ++i) {
                 ivl_lval_t lv = ivl_stmt_lval(st, i);
-                if (ivl_lval_idx(lv) != nullptr || (!is_f && ivl_lval_part_off(lv) != nullptr)) {
+                ivl_signal_t lsig = ivl_lval_sig(lv);
+                if (ivl_lval_idx(lv) != nullptr || (!is_f && ivl_lval_part_off(lv) != nullptr) ||
+                    (lsig && ivl_signal_dimensions(lsig) > 0)) {
                     sorry_msg(*this, ivl_stmt_file(st), ivl_stmt_lineno(st),
                               "array-element force/release or part-select procedural assign/deassign not supported in tgt-cpp yet");
                     return;
@@ -789,6 +877,12 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
             if (stype == IVL_ST_FORCE || stype == IVL_ST_CASSIGN) {
                 ivl_expr_t rv = ivl_stmt_rval(st);
                 prescan_expr(rv);
+                // Only a single l-value can follow later changes of its source.
+                if (ivl_stmt_lvals(st) > 1 && rv && ivl_expr_type(rv) == IVL_EX_SIGNAL) {
+                    sorry_msg(*this, ivl_stmt_file(st), ivl_stmt_lineno(st),
+                              "force/assign of a concatenation from a variable source is not supported in tgt-cpp yet");
+                    return;
+                }
                 // Track signal-to-signal continuous link
                 if (rv && ivl_expr_type(rv) == IVL_EX_SIGNAL && !ivl_expr_oper1(rv) &&
                     ivl_stmt_lvals(st) == 1) {
@@ -932,6 +1026,7 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
             }
             prescan_expr(ivl_stmt_rval(st));
             prescan_expr(ivl_stmt_delay_expr(st));
+            if (errors == 0) check_array_assign(st);
             for (unsigned i = 0; i < ivl_stmt_lvals(st); ++i) {
                 ivl_lval_t lv = ivl_stmt_lval(st, i);
                 if (ivl_lval_property_idx(lv) >= 0) {
@@ -1830,8 +1925,21 @@ bool DesignIR::build(ivl_design_t des) {
         if (errors > 0) return false;
     }
     for (int32_t fsid : func_scopes) {
-        prescan_stmt(ivl_scope_def(scopes[fsid].scope), fsid);
+        ivl_scope_t fsc = scopes[fsid].scope;
+        prescan_stmt(ivl_scope_def(fsc), fsid);
         if (errors > 0) return false;
+        for (unsigned i = 1; i < ivl_scope_ports(fsc); ++i) {
+            ivl_signal_t port = ivl_scope_port(fsc, i);
+            int32_t psid = sig_id_of(port);
+            // Output and inout formals are read back by the caller.
+            if (psid >= 0 && ivl_signal_port(port) != IVL_SIP_INPUT) sigs[psid].read_in_proc = true;
+            if (ivl_signal_port(port) == IVL_SIP_REF &&
+                !body_only_writes_locals(ivl_scope_def(fsc), fsc)) {
+                sorry_msg(*this, ivl_scope_file(fsc), ivl_scope_lineno(fsc),
+                          "functions with ref arguments that can modify variables are not supported in tgt-cpp yet");
+                return false;
+            }
+        }
     }
     for (int32_t tsid : task_scopes) {
         prescan_stmt(ivl_scope_def(scopes[tsid].scope), tsid);

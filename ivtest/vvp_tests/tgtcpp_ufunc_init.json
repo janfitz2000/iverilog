@@ -1,0 +1,5 @@
+{
+    "type" : "normal",
+    "source" : "tgtcpp_ufunc_init.v",
+    "iverilog-args" : [ "-g2012" ]
+}

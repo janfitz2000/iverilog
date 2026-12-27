@@ -140,6 +140,46 @@ struct ProcEmitGlobal {
     }
 };
 
+// Emit C++ statements to write the double `v` to a real variable or array word
+static void emit_real_write(std::ostringstream& os, const std::string& ind,
+                            const DesignIR& ir, const ConeOpt& opt, int32_t sid,
+                            const std::string& idx_v, const std::string& v, bool bypass_cassign) {
+    const SignalInfo& si = ir.sigs[sid];
+    if (si.is_array) {
+        if (!si.word_nex_ids.empty()) {
+            os << ind << "  if (!" << idx_v << ".has_xz()) {\n";
+            os << ind << "    switch (ivl_rt::vec4_to_index(" << idx_v << ")) {\n";
+            for (size_t k = 0; k < si.word_nex_ids.size(); ++k) {
+                int32_t wn = si.word_nex_ids[k];
+                if (wn < 0 || ir.nexuses[wn].is_const || ir.nexuses[wn].is_dead) continue;
+                os << ind << "    case " << k << ": set_n" << wn << "(" << v << "); break;\n";
+            }
+            os << ind << "    default: break;\n";
+            os << ind << "    }\n";
+            os << ind << "  }\n";
+        } else {
+            os << ind << "  uint64_t _iu = ivl_rt::vec4_to_index(" << idx_v << ");\n";
+            os << ind << "  if (!" << idx_v << ".has_xz() && _iu < " << si.array_count << "ULL) {\n";
+            auto mon = arr_mon_hooks(ir, si, "");
+            os << ind << "    " << mon.first << arr_wt_expr(ir, si) << "[_iu] = " << v << "; " << mon.second << "\n";
+            if (!si.is_auto) {
+                for (int32_t tid : opt.arr_comb_fanout[sid]) {
+                    os << ind << "    mark_comb_dirty(" << tid << ");\n";
+                }
+            }
+            os << ind << "  }\n";
+        }
+    } else if (si.is_auto) {
+        os << ind << "  wt_S" << ir.scopes[si.scope_id].auto_root_id << "->v_" << sid << " = " << v << ";\n";
+    } else if (si.nex_id >= 0 && !ir.nexuses[si.nex_id].is_const) {
+        if (ir.nexuses[si.nex_id].is_cassigned && !bypass_cassign) {
+            os << ind << "  if (!ca_active_" << si.nex_id << ") set_n" << si.nex_id << "(" << v << ");\n";
+        } else {
+            os << ind << "  set_n" << si.nex_id << "(" << v << ");\n";
+        }
+    }
+}
+
 // Emit a Vec4<W> expression for reading a single lval (used for compound assignments +=, -=, etc.)
 static std::string emit_lval_read(const DesignIR& ir, ivl_lval_t lv,
                                   const std::string& idx_var, const std::string& off_var,
@@ -186,6 +226,13 @@ static std::string emit_lval_read(const DesignIR& ir, ivl_lval_t lv,
            off_var + ", " + (osgn ? "true" : "false") + "), " + off_var + ".has_xz())";
 }
 
+static void emit_sig_write(std::ostringstream& os, const std::string& ind,
+                           const DesignIR& ir, const ConeOpt& opt,
+                           ivl_signal_t sig, unsigned w, ivl_expr_t part_ex, bool bool_lval,
+                           const std::string& val_expr,
+                           const std::string& idx_var, const std::string& off_var,
+                           const std::string& self_prefix, bool bypass_cassign);
+
 // Emit C++ statements to write `val_expr` (of type Vec4<w>) to a single lval `lv`
 static void emit_lval_write(std::ostringstream& os, const std::string& ind,
                             const DesignIR& ir, const ConeOpt& opt,
@@ -194,13 +241,22 @@ static void emit_lval_write(std::ostringstream& os, const std::string& ind,
                             const std::string& self_prefix, bool bypass_cassign = false) {
     ivl_signal_t sig = ivl_lval_sig(lv);
     if (!sig) return;
+    emit_sig_write(os, ind, ir, opt, sig, ivl_lval_width(lv), ivl_lval_part_off(lv),
+                   ivl_lval_data_type(lv) == IVL_VT_BOOL, val_expr, idx_var, off_var,
+                   self_prefix, bypass_cassign);
+}
+
+static void emit_sig_write(std::ostringstream& os, const std::string& ind,
+                           const DesignIR& ir, const ConeOpt& opt,
+                           ivl_signal_t sig, unsigned w, ivl_expr_t part_ex, bool bool_lval,
+                           const std::string& val_expr,
+                           const std::string& idx_var, const std::string& off_var,
+                           const std::string& self_prefix, bool bypass_cassign) {
     int32_t sid = ir.sig_id_of(sig);
     const SignalInfo& si = ir.sigs[sid];
-    unsigned w = ivl_lval_width(lv);
-    ivl_expr_t part_ex = ivl_lval_part_off(lv);
 
     std::string v = val_expr;
-    if (ivl_lval_data_type(lv) == IVL_VT_BOOL || si.is_bool) {
+    if (bool_lval || si.is_bool) {
         v = "(" + v + ").cast_bool()";
     }
 
@@ -540,12 +596,103 @@ static void emit_format_call(std::ostringstream& os, const std::string& ind,
     os << ind << "}\n";
 }
 
+// The optimizer results, for function copy-out code emitted from expressions.
+static const ConeOpt* copy_out_opt = nullptr;
+
 // Forward declaration for non-suspending statement emitter
 static void emit_nonsuspend_stmt(std::ostringstream& os, const std::string& ind,
                                  ProcEmitGlobal& g, ivl_statement_t st,
                                  int32_t cur_scope_id, int32_t cur_func_scope,
                                  FinishMode fmode = FinishMode::VOID_RET,
                                  const std::string& cont_lbl = "");
+
+// True if `st` assigns a whole unpacked array (checked to be a plain copy).
+static bool is_array_copy(ivl_statement_t st) {
+    ivl_lval_t lv = ivl_stmt_lval(st, 0);
+    ivl_signal_t sig = ivl_lval_sig(lv);
+    return sig && ivl_signal_dimensions(sig) > 0 && !ivl_lval_idx(lv);
+}
+
+// Source words of an unpacked array copy, in destination word order. Words
+// correspond left to right in each dimension (IEEE 1800 7.6).
+static std::vector<unsigned> array_copy_map(ivl_signal_t dst, ivl_signal_t src, unsigned count) {
+    std::vector<unsigned> map(count);
+    for (unsigned k = 0; k < count; ++k) {
+        unsigned rest = k, stride = 1, word = 0;
+        for (unsigned dim = ivl_signal_dimensions(dst); dim > 0; --dim) {
+            int dm = ivl_signal_array_msb(dst, dim - 1), dl = ivl_signal_array_lsb(dst, dim - 1);
+            int sm = ivl_signal_array_msb(src, dim - 1), sl = ivl_signal_array_lsb(src, dim - 1);
+            unsigned width = unsigned(std::abs(dm - dl)) + 1;
+            unsigned off = rest % width;
+            rest /= width;
+            if ((dm < dl) != (sm < sl)) off = width - 1 - off;
+            word += off * stride;
+            stride *= width;
+        }
+        map[k] = word;
+    }
+    return map;
+}
+
+static std::string array_word_read(const DesignIR& ir, const SignalInfo& si, unsigned k) {
+    if (si.word_nex_ids.empty()) return arr_rd_expr(ir, si) + "[" + std::to_string(k) + "]";
+    if (si.word_nex_ids[k] >= 0) return nex_read_expr(ir, si.word_nex_ids[k]);
+    return si.is_real ? std::string("0.0") : vec4_type(si.width) + "::all_x()";
+}
+
+// Write every word of array `dst`. `val(k)` is the value of word k, and
+// `loop_val` that of word `_k` if the words can be copied in a loop.
+template <class Val>
+static void emit_array_write(std::ostringstream& os, const std::string& ind,
+                             const DesignIR& ir, const ConeOpt& opt, const SignalInfo& dst,
+                             Val val, const std::string& loop_val, const std::string& self_prefix) {
+    if (!dst.word_nex_ids.empty()) {
+        for (unsigned k = 0; k < dst.array_count; ++k) {
+            int32_t wn = dst.word_nex_ids[k];
+            if (wn < 0 || ir.nexuses[wn].is_const || ir.nexuses[wn].is_dead ||
+                ir.nexuses[wn].is_inlined || ir.nexuses[wn].fg1_internal) continue;
+            os << ind << self_prefix << "set_n" << wn << "(" << val(k) << ");\n";
+        }
+        return;
+    }
+    std::string a = self_prefix + arr_wt_expr(ir, dst);
+    auto mon = arr_mon_hooks(ir, dst, self_prefix);
+    if (!mon.first.empty()) os << ind << mon.first << "\n";
+    if (!loop_val.empty()) {
+        os << ind << "for (unsigned _k = 0; _k < " << dst.array_count << "U; ++_k) " << a << "[_k] = " << loop_val << ";\n";
+    } else {
+        for (unsigned k = 0; k < dst.array_count; ++k) os << ind << a << "[" << k << "] = " << val(k) << ";\n";
+    }
+    if (!mon.second.empty()) os << ind << mon.second << "\n";
+    if (!dst.is_auto) {
+        for (int32_t tid : opt.arr_comb_fanout[dst.id]) os << ind << self_prefix << "mark_comb_dirty(" << tid << ");\n";
+    }
+}
+
+// Emit a blocking whole unpacked array copy.
+static void emit_array_copy(std::ostringstream& os, const std::string& ind,
+                            const DesignIR& ir, const ConeOpt& opt, ivl_statement_t st) {
+    ivl_signal_t dsig = ivl_lval_sig(ivl_stmt_lval(st, 0));
+    ivl_signal_t ssig = ivl_expr_signal(ivl_stmt_rval(st));
+    const SignalInfo& dst = ir.sigs[ir.sig_id_of(dsig)];
+    const SignalInfo& src = ir.sigs[ir.sig_id_of(ssig)];
+    std::vector<unsigned> map = array_copy_map(dsig, ssig, dst.array_count);
+    bool to_bool = dst.is_bool && !src.is_bool;
+    bool in_order = src.word_nex_ids.empty();
+    for (unsigned k = 0; k < dst.array_count; ++k) in_order = in_order && map[k] == k;
+    auto val = [&](unsigned k) {
+        std::string v = array_word_read(ir, src, map[k]);
+        return to_bool ? "(" + v + ").cast_bool()" : v;
+    };
+    std::string loop_val;
+    if (in_order) {
+        loop_val = arr_rd_expr(ir, src) + "[_k]";
+        if (to_bool) loop_val = "(" + loop_val + ").cast_bool()";
+    }
+    os << ind << "{\n";
+    emit_array_write(os, ind + "  ", ir, opt, dst, val, loop_val, "");
+    os << ind << "}\n";
+}
 
 // Emit IVL_ST_ASSIGN (always non-suspending)
 static void emit_stmt_assign(std::ostringstream& os, const std::string& ind,
@@ -556,6 +703,11 @@ static void emit_stmt_assign(std::ostringstream& os, const std::string& ind,
     const DesignIR& ir = g.ir;
     unsigned nlvals = ivl_stmt_lvals(st);
     if (nlvals == 0) return;
+
+    if (is_array_copy(st)) {
+        emit_array_copy(os, ind, ir, g.opt, st);
+        return;
+    }
 
     ivl_expr_t rval = ivl_stmt_rval(st);
     char op = (ivl_statement_type(st) == IVL_ST_ASSIGN) ? ivl_stmt_opcode(st) : 0;
@@ -614,39 +766,7 @@ static void emit_stmt_assign(std::ostringstream& os, const std::string& ind,
             if (fmode == FinishMode::TIER1_RET) os << "st.pc = 0xFFFFFFFFU; return; }\n";
             else os << "return; }\n";
         }
-        if (si.is_array) {
-            if (!si.word_nex_ids.empty()) {
-                os << ind << "  if (!" << idx_v << ".has_xz()) {\n";
-                os << ind << "    switch (ivl_rt::vec4_to_index(" << idx_v << ")) {\n";
-                for (size_t k = 0; k < si.word_nex_ids.size(); ++k) {
-                    int32_t wn = si.word_nex_ids[k];
-                    if (wn < 0 || ir.nexuses[wn].is_const || ir.nexuses[wn].is_dead) continue;
-                    os << ind << "    case " << k << ": set_n" << wn << "(_rv); break;\n";
-                }
-                os << ind << "    default: break;\n";
-                os << ind << "    }\n";
-                os << ind << "  }\n";
-            } else {
-                os << ind << "  uint64_t _iu = ivl_rt::vec4_to_index(" << idx_v << ");\n";
-                os << ind << "  if (!" << idx_v << ".has_xz() && _iu < " << si.array_count << "ULL) {\n";
-                auto mon = arr_mon_hooks(ir, si, "");
-                os << ind << "    " << mon.first << arr_wt_expr(ir, si) << "[_iu] = _rv; " << mon.second << "\n";
-                if (!si.is_auto) {
-                    for (int32_t tid : g.opt.arr_comb_fanout[sid]) {
-                        os << ind << "    mark_comb_dirty(" << tid << ");\n";
-                    }
-                }
-                os << ind << "  }\n";
-            }
-        } else if (si.is_auto) {
-            os << ind << "  wt_S" << ir.scopes[si.scope_id].auto_root_id << "->v_" << sid << " = _rv;\n";
-        } else if (si.nex_id >= 0 && !ir.nexuses[si.nex_id].is_const) {
-            if (ir.nexuses[si.nex_id].is_cassigned && !bypass_cassign) {
-                os << ind << "  if (!ca_active_" << si.nex_id << ") set_n" << si.nex_id << "(_rv);\n";
-            } else {
-                os << ind << "  set_n" << si.nex_id << "(_rv);\n";
-            }
-        }
+        emit_real_write(os, ind, ir, g.opt, sid, idx_v, "_rv", bypass_cassign);
         os << ind << "}\n";
         return;
     }
@@ -767,6 +887,78 @@ static void emit_stmt_assign(std::ostringstream& os, const std::string& ind,
 }
 
 // Emit IVL_ST_ASSIGN_NB (always non-suspending; schedules FIFO REG_NBASSIGN)
+// Evaluate a computed NBA delay into `_d`.
+static void emit_nba_delay(std::ostream& os, const std::string& ind, const DesignIR& ir, ivl_expr_t dex,
+                           int32_t cur_scope_id, int32_t cur_func_scope) {
+    uint64_t cdel = 0;
+    if (!dex || extract_const_u64(dex, cdel)) return;
+    if (ivl_expr_value(dex) == IVL_VT_REAL) {
+        os << ind << "  double _dr = " << emit_expr_real(ir, dex, cur_scope_id, cur_func_scope) << ";\n";
+        os << ind << "  uint64_t _d = (_dr <= 0.0 || !std::isfinite(_dr)) ? 0ULL : uint64_t(std::llround(_dr));\n";
+    } else {
+        os << ind << "  auto _de = " << emit_expr_vec4(ir, dex, cur_scope_id, cur_func_scope) << ";\n";
+        os << ind << "  uint64_t _d = _de.has_xz() ? 0ULL : _de.to_u64();\n";
+    }
+}
+
+// Schedule the NBA payload `_p` for callback `nba_cb_<nid>`.
+static void emit_nba_push(std::ostream& os, const std::string& ind, int nid, ivl_expr_t dex, bool is_zero_delay) {
+    uint64_t cdel = 0;
+    if (is_zero_delay) {
+        os << ind << "  uint32_t _off = sched.alloc_nba_now(&_p, sizeof(_p));\n";
+        os << ind << "  sched.push_nba(nba_cb_" << nid << ", _off, 0);\n";
+    } else if (extract_const_u64(dex, cdel) && cdel > 0) {
+        os << ind << "  uint32_t _fidx = sched.alloc_nba_fut(&_p, sizeof(_p));\n";
+        os << ind << "  sched.schedule_at(" << cdel << "ULL, nba_cb_" << nid << ", _fidx, 1, ivl_rt::REG_NBASSIGN);\n";
+    } else {
+        os << ind << "  if (_d == 0) { uint32_t _off = sched.alloc_nba_now(&_p, sizeof(_p)); sched.push_nba(nba_cb_" << nid << ", _off, 0); }\n";
+        os << ind << "  else { uint32_t _fidx = sched.alloc_nba_fut(&_p, sizeof(_p)); sched.schedule_at(_d, nba_cb_" << nid << ", _fidx, 1, ivl_rt::REG_NBASSIGN); }\n";
+    }
+}
+
+// Emit a non-blocking whole unpacked array copy.
+static void emit_array_copy_nb(std::ostringstream& os, const std::string& ind,
+                               ProcEmitGlobal& g, ivl_statement_t st,
+                               int32_t cur_scope_id, int32_t cur_func_scope) {
+    const DesignIR& ir = g.ir;
+    ivl_signal_t dsig = ivl_lval_sig(ivl_stmt_lval(st, 0));
+    ivl_signal_t ssig = ivl_expr_signal(ivl_stmt_rval(st));
+    const SignalInfo& dst = ir.sigs[ir.sig_id_of(dsig)];
+    const SignalInfo& src = ir.sigs[ir.sig_id_of(ssig)];
+    std::vector<unsigned> map = array_copy_map(dsig, ssig, dst.array_count);
+    bool to_bool = dst.is_bool && !src.is_bool;
+    int nid = g.next_nba_id++;
+
+    std::ostringstream decl;
+    decl << "  struct NbaP_" << nid << " { "
+         << (dst.is_real ? std::string("double") : vec4_type(dst.width))
+         << " val[" << dst.array_count << "]; };\n";
+    decl << "  static void nba_cb_" << nid << "(void* _s, uint32_t _idx, uint32_t _is_fut) {\n";
+    decl << "    Sim* self = static_cast<Sim*>(_s);\n";
+    decl << "    NbaP_" << nid << " _p;\n";
+    decl << "    const void* _ptr = _is_fut ? self->sched.get_nba_fut(_idx) : self->sched.get_nba_now(_idx);\n";
+    decl << "    std::memcpy(&_p, _ptr, sizeof(_p));\n";
+    decl << "    if (_is_fut) self->sched.free_nba_fut(_idx);\n";
+    auto val = [](unsigned k) { return "_p.val[" + std::to_string(k) + "]"; };
+    emit_array_write(decl, "    ", ir, g.opt, dst, val, "_p.val[_k]", "self->");
+    decl << "  }\n";
+    g.nba_decls.push_back(decl.str());
+
+    os << ind << "{\n";
+    os << ind << "  NbaP_" << nid << " _p{};\n";
+    for (unsigned k = 0; k < dst.array_count; ++k) {
+        std::string v = array_word_read(ir, src, map[k]);
+        if (to_bool) v = "(" + v + ").cast_bool()";
+        os << ind << "  _p.val[" << k << "] = " << v << ";\n";
+    }
+    ivl_expr_t dex = ivl_stmt_delay_expr(st);
+    uint64_t cdel = 0;
+    bool is_zero_delay = (!dex || (extract_const_u64(dex, cdel) && cdel == 0));
+    emit_nba_delay(os, ind, ir, dex, cur_scope_id, cur_func_scope);
+    emit_nba_push(os, ind, nid, dex, is_zero_delay);
+    os << ind << "}\n";
+}
+
 static void emit_stmt_assign_nb(std::ostringstream& os, const std::string& ind,
                                 ProcEmitGlobal& g, ivl_statement_t st,
                                 int32_t cur_scope_id, int32_t cur_func_scope,
@@ -774,6 +966,11 @@ static void emit_stmt_assign_nb(std::ostringstream& os, const std::string& ind,
     const DesignIR& ir = g.ir;
     unsigned nlvals = ivl_stmt_lvals(st);
     if (nlvals == 0) return;
+
+    if (is_array_copy(st)) {
+        emit_array_copy_nb(os, ind, g, st, cur_scope_id, cur_func_scope);
+        return;
+    }
 
     ivl_expr_t rval = ivl_stmt_rval(st);
     bool is_real = (nlvals == 1 && ivl_lval_data_type(ivl_stmt_lval(st, 0)) == IVL_VT_REAL);
@@ -1018,15 +1215,7 @@ static void emit_stmt_assign_nb(std::ostringstream& os, const std::string& ind,
     // For a vector with a computed offset, vvp evaluates a computed delay first.
     std::ostringstream delay_eval;
     bool dyn_delay = !is_zero_delay && !extract_const_u64(dex, cdel);
-    if (dyn_delay) {
-        if (ivl_expr_value(dex) == IVL_VT_REAL) {
-            delay_eval << ind << "  double _dr = " << emit_expr_real(ir, dex, cur_scope_id, cur_func_scope) << ";\n";
-            delay_eval << ind << "  uint64_t _d = (_dr <= 0.0 || !std::isfinite(_dr)) ? 0ULL : uint64_t(std::llround(_dr));\n";
-        } else {
-            delay_eval << ind << "  auto _de = " << emit_expr_vec4(ir, dex, cur_scope_id, cur_func_scope) << ";\n";
-            delay_eval << ind << "  uint64_t _d = _de.has_xz() ? 0ULL : _de.to_u64();\n";
-        }
-    }
+    emit_nba_delay(delay_eval, ind, ir, dex, cur_scope_id, cur_func_scope);
     bool delay_first = false;
     for (unsigned i = 0; i < nlvals; ++i) {
         ivl_lval_t lv = ivl_stmt_lval(st, i);
@@ -1050,17 +1239,8 @@ static void emit_stmt_assign_nb(std::ostringstream& os, const std::string& ind,
         }
     }
 
-    if (is_zero_delay) {
-        os << ind << "  uint32_t _off = sched.alloc_nba_now(&_p, sizeof(_p));\n";
-        os << ind << "  sched.push_nba(nba_cb_" << nid << ", _off, 0);\n";
-    } else if (extract_const_u64(dex, cdel) && cdel > 0) {
-        os << ind << "  uint32_t _fidx = sched.alloc_nba_fut(&_p, sizeof(_p));\n";
-        os << ind << "  sched.schedule_at(" << cdel << "ULL, nba_cb_" << nid << ", _fidx, 1, ivl_rt::REG_NBASSIGN);\n";
-    } else {
-        if (!delay_first) os << delay_eval.str();
-        os << ind << "  if (_d == 0) { uint32_t _off = sched.alloc_nba_now(&_p, sizeof(_p)); sched.push_nba(nba_cb_" << nid << ", _off, 0); }\n";
-        os << ind << "  else { uint32_t _fidx = sched.alloc_nba_fut(&_p, sizeof(_p)); sched.schedule_at(_d, nba_cb_" << nid << ", _fidx, 1, ivl_rt::REG_NBASSIGN); }\n";
-    }
+    if (!is_zero_delay && !delay_first) os << delay_eval.str();
+    emit_nba_push(os, ind, nid, dex, is_zero_delay);
     os << ind << "}\n";
 }
 
@@ -2117,7 +2297,34 @@ void SmBuilder::emit_stmt(ivl_statement_t st, int32_t cur_scope_id, int inline_d
 
 } // namespace
 
+std::string emit_ufunc_copy_out(const DesignIR& ir, ivl_expr_t actual, ivl_signal_t port,
+                                const std::string& val, int32_t cur_scope_id,
+                                int32_t cur_func_scope) {
+    ivl_signal_t sig = ivl_expr_signal(actual);
+    int32_t sid = ir.sig_id_of(sig);
+    const SignalInfo& si = ir.sigs[sid];
+    std::ostringstream os;
+    os << "{ ";
+    // The word index is evaluated after the function has returned.
+    if (si.is_array) {
+        os << "auto _ci = " << emit_expr_vec4(ir, ivl_expr_oper1(actual), cur_scope_id, cur_func_scope) << ";\n";
+    }
+    if (ivl_signal_data_type(port) == IVL_VT_REAL) {
+        emit_real_write(os, "", ir, *copy_out_opt, sid, "_ci", val, false);
+    } else {
+        std::string v = val;
+        if (ivl_signal_width(port) != si.width) {
+            v = std::string(ivl_signal_signed(port) ? "ivl_rt::pad_s<" : "ivl_rt::pad_u<") +
+                std::to_string(si.width) + ">(" + val + ")";
+        }
+        emit_sig_write(os, "", ir, *copy_out_opt, sig, si.width, nullptr, false, v, "_ci", "", "", false);
+    }
+    os << "} ";
+    return os.str();
+}
+
 void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt& opt) {
+    copy_out_opt = &opt;
     ProcEmitGlobal g(ir, opt);
 
     // Track per-process Tier-0 armed flag + monitor state
@@ -2203,7 +2410,11 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
         for (unsigned i = 1; i < np; ++i) {
             if (i > 1) func_buf << ", ";
             ivl_signal_t p = ivl_scope_port(fsc, i);
-            func_buf << ((ivl_signal_data_type(p) == IVL_VT_REAL) ? "double" : ("const " + vec4_type(ivl_signal_width(p)) + "&"));
+            std::string atype = (ivl_signal_data_type(p) == IVL_VT_REAL) ? "double" : vec4_type(ivl_signal_width(p));
+            ivl_signal_port_t dir = ivl_signal_port(p);
+            if (dir == IVL_SIP_OUTPUT || dir == IVL_SIP_INOUT) atype += "&";
+            else if (atype != "double") atype = "const " + atype + "&";
+            func_buf << atype;
             func_buf << " _arg" << i;
         }
         func_buf << ") {\n";
@@ -2215,7 +2426,7 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
         for (unsigned i = 1; i < np; ++i) {
             ivl_signal_t p = ivl_scope_port(fsc, i);
             int32_t psid = ir.sig_id_of(p);
-            if (psid < 0) continue;
+            if (psid < 0 || ivl_signal_port(p) == IVL_SIP_OUTPUT) continue;
             const SignalInfo& psi = ir.sigs[psid];
             std::string aval = "_arg" + std::to_string(i);
             if (!psi.is_real && psi.is_bool) aval = "(" + aval + ").cast_bool()";
@@ -2233,6 +2444,12 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
             func_buf << "    auto _ret = " << sig_read_expr(ir, ret_sid, fsid) << ";\n";
         } else {
             func_buf << "    " << rtype << " _ret{};\n";
+        }
+        for (unsigned i = 1; i < np; ++i) {
+            ivl_signal_t p = ivl_scope_port(fsc, i);
+            ivl_signal_port_t dir = ivl_signal_port(p);
+            if (dir != IVL_SIP_OUTPUT && dir != IVL_SIP_INOUT) continue;
+            func_buf << "    _arg" << i << " = " << sig_read_expr(ir, ir.sig_id_of(p), fsid) << ";\n";
         }
         if (is_auto && auto_root == fsid) {
             func_buf << "    leave_S" << fsid << "();\n";
@@ -2467,27 +2684,30 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
             out.line("set_n%d(%s);", l.out_nex, lit.c_str());
         }
     }
-    // Run full initial combinational sweep (excluding input-bearing UFUNC LPMs whose inputs weren't dirtied above)
-    if (!opt.comb_nodes.empty()) {
-        out.line("for (uint32_t _t = 0; _t < %zu; ++_t) comb_dirty[_t >> 6] |= (1ULL << (_t & 63));",
-                 opt.comb_nodes.size());
-        for (size_t tid = 0; tid < opt.comb_nodes.size(); ++tid) {
-            const CombNode& cn = opt.comb_nodes[tid];
-            if (cn.kind == CombKind::LPM &&
-                ivl_lpm_type(ir.lpms[cn.obj_id].lpm) == IVL_LPM_UFUNC &&
-                !ir.lpms[cn.obj_id].in_nex.empty()) {
-                bool any_const_in = false;
-                for (int32_t inx : ir.lpms[cn.obj_id].in_nex) {
-                    if (inx >= 0 && (ir.nexuses[inx].is_const ||
-                        (ir.nexuses[inx].drivers.size() == 1 && ir.nexuses[inx].drivers[0].kind == DriverKind::CONST))) {
-                        any_const_in = true;
-                        break;
-                    }
-                }
-                if (!any_const_in) {
-                    out.line("comb_dirty[%zu] &= ~(1ULL << %zu);", tid >> 6, tid & 63);
-                }
+    // Run full initial combinational sweep. Like vvp, every function call is
+    // evaluated at time 0, also when none of its inputs ever changes. A call
+    // with no constant input is left to init_ufunc(), which runs after the
+    // processes, so that it sees what they assign at time 0.
+    std::vector<uint64_t> ufunc_wait((opt.comb_nodes.size() + 63) / 64, 0);
+    for (size_t tid = 0; tid < opt.comb_nodes.size(); ++tid) {
+        const CombNode& cn = opt.comb_nodes[tid];
+        if (cn.kind != CombKind::LPM || ivl_lpm_type(ir.lpms[cn.obj_id].lpm) != IVL_LPM_UFUNC) continue;
+        bool any_const_in = ir.lpms[cn.obj_id].in_nex.empty();
+        for (int32_t inx : ir.lpms[cn.obj_id].in_nex) {
+            if (inx >= 0 && (ir.nexuses[inx].is_const ||
+                (ir.nexuses[inx].drivers.size() == 1 && ir.nexuses[inx].drivers[0].kind == DriverKind::CONST))) {
+                any_const_in = true;
+                break;
             }
+        }
+        if (!any_const_in) ufunc_wait[tid >> 6] |= (1ULL << (tid & 63));
+    }
+    if (!opt.comb_nodes.empty()) {
+        out.line("for (uint32_t _t = 0; _t < %zu; ++_t) if (!ufunc_waits(_t)) comb_dirty[_t >> 6] |= (1ULL << (_t & 63));",
+                 opt.comb_nodes.size());
+        // Calls already marked by an input change are evaluated now.
+        for (size_t w = 0; w < ufunc_wait.size(); ++w) {
+            if (ufunc_wait[w]) out.line("ufunc_seen[%zu] = comb_dirty[%zu];", w, w);
         }
         out.line("comb_sweep();");
     } else {
@@ -2496,6 +2716,31 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
     out.indent--;
     out.line("}");
     out.line("static void init_consts_cb(void* _s, uint32_t, uint32_t) { static_cast<Sim*>(_s)->init_consts(); }");
+
+    bool has_ufunc_wait = false;
+    if (!opt.comb_nodes.empty()) {
+        std::string words;
+        for (uint64_t w : ufunc_wait) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "0x%llxULL,", static_cast<unsigned long long>(w));
+            words += buf;
+            has_ufunc_wait = has_ufunc_wait || (w != 0);
+        }
+        out.line("static bool ufunc_waits(uint32_t _t) {");
+        out.line("  static constexpr uint64_t _w[] = {%s};", words.c_str());
+        out.line("  return (_w[_t >> 6] >> (_t & 63)) & 1ULL;");
+        out.line("}");
+    }
+    if (has_ufunc_wait) {
+        out.line("uint64_t ufunc_seen[%zu] = {};", ufunc_wait.size());
+        out.line("static void init_ufunc_cb(void* _s, uint32_t, uint32_t) {");
+        out.indent++;
+        out.line("Sim* self = static_cast<Sim*>(_s);");
+        out.line("for (uint32_t _t = 0; _t < %zu; ++_t)", opt.comb_nodes.size());
+        out.line("  if (ufunc_waits(_t) && !((self->ufunc_seen[_t >> 6] >> (_t & 63)) & 1ULL)) self->mark_comb_dirty(_t);");
+        out.indent--;
+        out.line("}");
+    }
 
     // 7. Emit init_sim()
     out.line("void init_sim() {");
@@ -2590,6 +2835,10 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
                 out.line("sched.push_active(run_proc_%d, 0);", pr.id);
             }
         }
+    }
+
+    if (has_ufunc_wait) {
+        out.line("sched.push_active(init_ufunc_cb);");
     }
 
     // Stage D: Tier-0 t0_trigger processes in inactive_q

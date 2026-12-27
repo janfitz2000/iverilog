@@ -1939,3 +1939,6 @@ tgtcpp_signed_delay		vvp_tests/tgtcpp_signed_delay.json
 tgtcpp_init_select_event	vvp_tests/tgtcpp_init_select_event.json
 tgtcpp_delayed_initial		vvp_tests/tgtcpp_delayed_initial.json
 tgtcpp_real_negzero		vvp_tests/tgtcpp_real_negzero.json
+tgtcpp_func_output_args	vvp_tests/tgtcpp_func_output_args.json
+tgtcpp_ufunc_init	vvp_tests/tgtcpp_ufunc_init.json
+tgtcpp_uarray_copy	vvp_tests/tgtcpp_uarray_copy.json

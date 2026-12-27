@@ -1,0 +1,5 @@
+{
+    "type" : "normal",
+    "source" : "tgtcpp_func_output_args.v",
+    "iverilog-args" : [ "-g2012" ]
+}
