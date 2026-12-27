@@ -49,6 +49,7 @@ jobs:
         make check-installed
 
     - name: Test compiled mode
+      if: ${{ !cancelled() }}
       run: |
         sh tools/cpp_smoke.sh "$(sed -n 's/^suffix = *//p' Makefile)"
 
@@ -94,6 +95,7 @@ jobs:
         make check-installed
 
     - name: Test compiled mode
+      if: ${{ !cancelled() }}
       run: |
         sh tools/cpp_smoke.sh "$(sed -n 's/^suffix = *//p' Makefile)"
 
@@ -163,6 +165,7 @@ jobs:
         make check-installed
 
     - name: Test compiled mode
+      if: ${{ !cancelled() }}
       run: |
         sh tools/cpp_smoke.sh "$(sed -n 's/^suffix = *//p' Makefile)"
 
@@ -235,6 +238,7 @@ jobs:
         make check-installed
 
     - name: Test compiled mode
+      if: ${{ !cancelled() }}
       run: |
         sh tools/cpp_smoke.sh "$(sed -n 's/^suffix = *//p' Makefile)"
 
