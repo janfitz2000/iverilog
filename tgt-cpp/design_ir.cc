@@ -871,6 +871,69 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
     }
 }
 
+// Canonical nexuses whose value may carry a strength other than strong (or
+// HiZ). Strength only crosses BUFT, PART_PV and CONCATZ; every other device,
+// including the BUFZ of a continuous assign, drives with its own strength.
+std::vector<bool> DesignIR::weak_nets() const {
+    std::vector<bool> weak(nexuses.size(), false);
+    std::vector<int> ndrv(nexuses.size(), 0);
+    std::vector<bool> wired(nexuses.size(), false);
+    auto canon = [&](int32_t n) { return n < 0 ? n : find_canon_nex(n); };
+    auto seed = [&](int32_t n, bool w) {
+        if (n < 0) return;
+        ndrv[n]++;
+        if (w) weak[n] = true;
+    };
+    auto non_strong = [](uint8_t s0, uint8_t s1) {
+        return s0 != IVL_DR_STRONG || s1 != IVL_DR_STRONG;
+    };
+    for (const auto& s : sigs) {
+        int32_t n = canon(s.nex_id);
+        if (n < 0) continue;
+        ivl_signal_type_t st = ivl_signal_type(s.sig);
+        if (st == IVL_SIT_TRI0 || st == IVL_SIT_TRI1) weak[n] = true;
+        if (st == IVL_SIT_TRIAND || st == IVL_SIT_TRIOR) wired[n] = true;
+        if (s.is_reg) ndrv[n]++;
+    }
+    for (const auto& c : consts) seed(canon(c.out_nex), non_strong(c.str0, c.str1));
+    for (const auto& l : logics) {
+        if (l.elided) continue;
+        ivl_logic_t lt = ivl_logic_type(l.log);
+        seed(canon(l.out_nex), non_strong(l.str0, l.str1) ||
+             lt == IVL_LO_BUFIF0 || lt == IVL_LO_BUFIF1 ||
+             lt == IVL_LO_NOTIF0 || lt == IVL_LO_NOTIF1 ||
+             lt == IVL_LO_PULLUP || lt == IVL_LO_PULLDOWN);
+    }
+    for (const auto& lp : lpms) {
+        if (!lp.elided) seed(canon(lp.out_nex), non_strong(lp.str0, lp.str1));
+    }
+    // A multiply driven wor/wand net is resolved to a plain value.
+    for (size_t n = 0; n < nexuses.size(); ++n) {
+        if (wired[n] && ndrv[n] > 1) weak[n] = false;
+    }
+    bool changed = true;
+    auto pass = [&](int32_t in, int32_t out) {
+        in = canon(in); out = canon(out);
+        if (in < 0 || out < 0 || !weak[in] || weak[out] || (wired[out] && ndrv[out] > 1)) return;
+        weak[out] = true;
+        changed = true;
+    };
+    while (changed) {
+        changed = false;
+        for (const auto& l : logics) {
+            if (l.elided || ivl_logic_type(l.log) != IVL_LO_BUFT) continue;
+            for (int32_t in : l.in_nex) pass(in, l.out_nex);
+        }
+        for (const auto& lp : lpms) {
+            if (lp.elided) continue;
+            ivl_lpm_type_t lt = ivl_lpm_type(lp.lpm);
+            if (lt != IVL_LPM_PART_PV && lt != IVL_LPM_CONCATZ) continue;
+            for (int32_t in : lp.in_nex) pass(in, lp.out_nex);
+        }
+    }
+    return weak;
+}
+
 void DesignIR::rebuild_nexus_metadata() {
     // Reset per-nexus computed metadata (preserve canon_id and is_dead)
     for (auto& nx : nexuses) {
@@ -1077,7 +1140,7 @@ void DesignIR::rebuild_nexus_metadata() {
         for (const auto& l : logics) {
             if (l.elided || l.out_nex < 0 || l.in_nex.empty()) continue;
             ivl_logic_t lt = ivl_logic_type(l.log);
-            if (lt == IVL_LO_BUFT || lt == IVL_LO_BUFZ) {
+            if (lt == IVL_LO_BUFT) {
                 int32_t inx = l.in_nex[0];
                 if (inx >= 0 && nexuses[inx].has_vec8 && !nexuses[l.out_nex].has_vec8) {
                     nexuses[l.out_nex].has_vec8 = true;
@@ -1088,7 +1151,7 @@ void DesignIR::rebuild_nexus_metadata() {
         for (const auto& lp : lpms) {
             if (lp.elided || lp.out_nex < 0) continue;
             ivl_lpm_type_t lt = ivl_lpm_type(lp.lpm);
-            if (lt == IVL_LPM_PART_PV || lt == IVL_LPM_PART_VP) {
+            if (lt == IVL_LPM_PART_PV) {
                 if (!lp.in_nex.empty() && lp.in_nex[0] >= 0 &&
                     nexuses[lp.in_nex[0]].has_vec8 && !nexuses[lp.out_nex].has_vec8) {
                     nexuses[lp.out_nex].has_vec8 = true;
@@ -1125,7 +1188,7 @@ void DesignIR::rebuild_nexus_metadata() {
         for (const auto& l : logics) {
             if (l.elided || l.out_nex < 0 || l.in_nex.empty()) continue;
             ivl_logic_t lt = ivl_logic_type(l.log);
-            if ((lt == IVL_LO_BUFT || lt == IVL_LO_BUFZ) && out_demands_vec8(l.out_nex)) {
+            if (lt == IVL_LO_BUFT && out_demands_vec8(l.out_nex)) {
                 int32_t id = l.in_nex[0];
                 if (id >= 0) {
                     NexInfo& inx = nexuses[id];
@@ -1139,7 +1202,7 @@ void DesignIR::rebuild_nexus_metadata() {
         for (const auto& lp : lpms) {
             if (lp.elided || lp.out_nex < 0 || !out_demands_vec8(lp.out_nex)) continue;
             ivl_lpm_type_t lt = ivl_lpm_type(lp.lpm);
-            if (lt == IVL_LPM_PART_PV || lt == IVL_LPM_PART_VP) {
+            if (lt == IVL_LPM_PART_PV) {
                 if (!lp.in_nex.empty() && lp.in_nex[0] >= 0) {
                     NexInfo& inx = nexuses[lp.in_nex[0]];
                     if (inx.has_vec8 && !inx.is_const && !inx.is_dead && !inx.store_vec8) {
@@ -1268,7 +1331,9 @@ void DesignIR::resolve_nexuses() {
         }
     }
 
-    // Elide transparent zero-delay strong-drive BUFZ/BUFT
+    // Elide transparent zero-delay strong-drive BUFZ/BUFT. A BUFZ is only
+    // transparent if its input can never carry a non-strong strength.
+    const std::vector<bool> weak_in = weak_nets();
     for (auto& l : logics) {
         ivl_logic_t lt = ivl_logic_type(l.log);
         if ((lt == IVL_LO_BUFZ || lt == IVL_LO_BUFT) &&
@@ -1277,6 +1342,7 @@ void DesignIR::resolve_nexuses() {
             l.out_nex >= 0 && l.in_nex.size() == 1 && l.in_nex[0] >= 0) {
             int32_t out_c = find_canon_nex(l.out_nex);
             int32_t in_c = find_canon_nex(l.in_nex[0]);
+            if (lt == IVL_LO_BUFZ && weak_in[in_c]) continue;
             if (out_c != in_c && raw_drv_count[l.out_nex] == 1 && raw_drv_count[out_c] == 1 &&
                 !raw_special_net[l.out_nex] && !raw_special_net[out_c] &&
                 !nexuses[out_c].is_forced && !nexuses[in_c].is_forced &&
@@ -1289,6 +1355,9 @@ void DesignIR::resolve_nexuses() {
 
     // Initial canonical metadata build (identifies is_disjoint_part_pv)
     rebuild_nexus_metadata();
+
+    // A part select drives strong, so it must not merge with a weak source.
+    const std::vector<bool> weak = weak_nets();
 
     // 3b/3c. Unified fixpoint loop:
     //   - Exact-slice PART_VP forwarding through disjoint PART_PV
@@ -1340,7 +1409,7 @@ void DesignIR::resolve_nexuses() {
                     if (dr.kind == DriverKind::LPM && dr.is_partial &&
                         dr.part_base == base && dr.part_width == pw) {
                         int32_t src = find_canon_nex(lpms[dr.obj_id].in_nex[0]);
-                        if (src >= 0 && src != on &&
+                        if (src >= 0 && src != on && !weak[src] &&
                             !nexuses[src].is_forced && !nexuses[src].is_cassigned &&
                             nexuses[src].width == onx.width && nexuses[src].vtype == onx.vtype) {
                             lp.elided = true;
@@ -1370,7 +1439,8 @@ void DesignIR::resolve_nexuses() {
                             if (src < 0) break;
                             unsigned wk = nexuses[src].width;
                             if (base == off && pw == wk) {
-                                if (src != on && !nexuses[src].is_forced && !nexuses[src].is_cassigned &&
+                                if (src != on && !weak[src] &&
+                                    !nexuses[src].is_forced && !nexuses[src].is_cassigned &&
                                     nexuses[src].width == onx.width && nexuses[src].vtype == onx.vtype) {
                                     lp.elided = true;
                                     nexuses[on].canon_id = src;

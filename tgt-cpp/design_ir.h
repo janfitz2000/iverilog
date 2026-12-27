@@ -224,6 +224,7 @@ private:
     void collect_scope(ivl_scope_t sc, int32_t parent_id);
     void prescan_stmt(ivl_statement_t st, int32_t scope_id);
     void prescan_expr(ivl_expr_t ex);
+    std::vector<bool> weak_nets() const;
     void rebuild_nexus_metadata();
     void resolve_nexuses();
     void classify_processes();

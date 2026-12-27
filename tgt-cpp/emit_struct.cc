@@ -106,8 +106,7 @@ static std::string emit_nex_vec8_expr(const DesignIR& ir, const ConeOpt& opt,
 static std::string emit_logic_vec8_expr(const DesignIR& ir, const ConeOpt& opt, const LogicInfo& l) {
     ivl_logic_t lt = ivl_logic_type(l.log);
     unsigned w = ir.nexuses[l.out_nex].width;
-    if ((lt == IVL_LO_BUFT || (lt == IVL_LO_BUFZ && l.str0 == IVL_DR_STRONG && l.str1 == IVL_DR_STRONG)) &&
-        !l.in_nex.empty() && l.in_nex[0] >= 0 && ir.nexuses[l.in_nex[0]].store_vec8) {
+    if (lt == IVL_LO_BUFT && !l.in_nex.empty() && l.in_nex[0] >= 0 && ir.nexuses[l.in_nex[0]].store_vec8) {
         return emit_nex_vec8_expr(ir, opt, l.in_nex[0], l.str0, l.str1);
     }
     auto in = [&](size_t idx) -> std::string {
@@ -470,22 +469,8 @@ static std::string emit_lpm_vec8_expr(const DesignIR& ir, const ConeOpt& opt, co
                struct_nex_read(ir, opt, lp.in_nex[0]) + ", " + std::to_string(lp.str0) + ", " +
                std::to_string(lp.str1) + "))";
     }
-    if (lt == IVL_LPM_PART_VP && lp.in_nex.size() == 1 && lp.in_nex[0] >= 0 &&
-        ir.nexuses[lp.in_nex[0]].store_vec8 && lp.str0 == IVL_DR_STRONG && lp.str1 == IVL_DR_STRONG) {
-        unsigned base = lp.has_custom_base ? lp.part_base : ivl_lpm_base(lp.lpm);
-        unsigned pw = ivl_lpm_width(lp.lpm);
-        return "ivl_rt::vec8_slice<" + std::to_string(base) + ", " + std::to_string(pw) + ", " +
-               std::to_string(ir.nexuses[lp.in_nex[0]].width) + ">(s8_" + std::to_string(lp.in_nex[0]) + ")";
-    }
-    if (lt == IVL_LPM_CONCATZ ||
-        (lt == IVL_LPM_CONCAT && lp.str0 == IVL_DR_STRONG && lp.str1 == IVL_DR_STRONG)) {
-        bool any_v8 = (lt == IVL_LPM_CONCATZ);
-        if (!any_v8) {
-            for (int32_t inx : lp.in_nex) {
-                if (inx >= 0 && ir.nexuses[inx].store_vec8) { any_v8 = true; break; }
-            }
-        }
-        if (any_v8 && !lp.in_nex.empty()) {
+    if (lt == IVL_LPM_CONCATZ) {
+        if (!lp.in_nex.empty()) {
             std::string acc = emit_nex_vec8_expr(ir, opt, lp.in_nex[0], lp.str0, lp.str1);
             for (size_t i = 1; i < lp.in_nex.size(); ++i) {
                 acc = "ivl_rt::vec8_concat(" + emit_nex_vec8_expr(ir, opt, lp.in_nex[i], lp.str0, lp.str1) + ", " + acc + ")";

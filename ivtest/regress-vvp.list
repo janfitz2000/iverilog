@@ -1930,3 +1930,4 @@ writemem-invalid		vvp_tests/writemem-invalid.json
 tgtcpp_twostate_temp		vvp_tests/tgtcpp_twostate_temp.json
 tgtcpp_clog2		vvp_tests/tgtcpp_clog2.json
 tgtcpp_format			vvp_tests/tgtcpp_format.json
+tgtcpp_strength_assign		vvp_tests/tgtcpp_strength_assign.json
