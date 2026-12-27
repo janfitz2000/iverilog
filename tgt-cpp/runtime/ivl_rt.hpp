@@ -14,6 +14,8 @@
 #include <vector>
 
 struct fstWriterContext;
+struct lt_trace;
+struct lxt2_wr_trace;
 
 namespace ivl_rt {
 
@@ -1988,13 +1990,15 @@ struct FastGate1Engine {
 };
 
 // ---------------------------------------------------------------------------
-// Direct Postponed-Region VCD & LZ4 FST Waveform Dumper
+// Direct Postponed-Region VCD, LZ4 FST, LXT and LXT2 Waveform Dumper
 // ---------------------------------------------------------------------------
 enum class DumpFormat : uint8_t {
     VCD = 0,
     FST_LZ4 = 1,
     FST_ZLIB = 2,
     NONE = 3,
+    LXT = 4,
+    LXT2 = 5,
 };
 
 struct DumpScopeMeta {
@@ -2070,6 +2074,11 @@ struct WaveDumper {
     struct ::fstWriterContext* fst_ctx = nullptr;
     size_t fst_bytes_since_flush = 0;
 
+    // LXT / LXT2 writers (vpi/lxt_write.c, vpi/lxt2_write.c)
+    struct ::lt_trace* lxt_ctx = nullptr;
+    struct ::lxt2_wr_trace* lxt2_ctx = nullptr;
+    bool lxt_space = false; // -lxt-space / -lxt2-space
+
     // Saved CLI plusargs
     std::vector<std::string> plusargs;
 
@@ -2128,8 +2137,17 @@ private:
     std::vector<uint32_t> word_arrays;  // owning array of each word item
     std::vector<std::string> word_names;
     uint32_t id_seq = 0;
+    std::vector<void*> lxt_syms;        // per item: lt_symbol / lxt2_wr_symbol
+    std::vector<std::string> lxt_names; // per item with its own symbol: full name
+    std::string lxt_prefix;             // open scopes, each followed by '.'
+    std::vector<size_t> lxt_prefix_len;
 
-    void open_file();
+    bool is_lxt() const { return format == DumpFormat::LXT || format == DumpFormat::LXT2; }
+    void open_lxt(const char* file, unsigned line);
+    void declare_lxt(uint32_t item, int32_t owner);
+    void set_lxt_space();
+
+    void open_file(const char* file, unsigned line);
     void grow_item_state();
     bool limit_reached();
     void stamp();

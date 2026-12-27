@@ -1,0 +1,6 @@
+{
+    "type"   : "normal",
+    "source" : "tgtcpp_lxt.v",
+    "gold"   : "tgtcpp_lxt",
+    "vvp-args-extended" : [ "-lxt" ]
+}

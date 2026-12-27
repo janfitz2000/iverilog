@@ -58,13 +58,21 @@ RT_CFLAGS = -O2 -I$(VPI_SRCDIR) -I../vpi -I.. -I$(srcdir)/.. @CPPFLAGS@ @DEFS@
 ifeq (@HAVE_LIBZ@,yes)
 RT_CXXFLAGS += -DIVL_RT_HAVE_FST=1 -DFST_WRITER_PARALLEL=1
 RT_CFLAGS += -DFST_INCLUDE_CONFIG=1 -DFST_WRITER_PARALLEL=1
+# Same availability as vpi.sys: LXT2 needs zlib, LXT needs zlib and bzip2
+RT_CXXFLAGS += -DIVL_RT_HAVE_LXT2=1
+ifeq (@HAVE_LIBBZ2@,yes)
+RT_CXXFLAGS += -DIVL_RT_HAVE_LXT=1
+endif
 endif
 
 O = tgt_cpp.o design_ir.o cone_opt.o emit_struct.o emit_expr.o emit_proc.o
 
 RT_O = ivl_rt.o
 ifeq (@HAVE_LIBZ@,yes)
-RT_O += fstapi_rt.o lz4_rt.o fastlz_rt.o
+RT_O += fstapi_rt.o lz4_rt.o fastlz_rt.o lxt2_write_rt.o
+ifeq (@HAVE_LIBBZ2@,yes)
+RT_O += lxt_write_rt.o
+endif
 endif
 
 all: dep cpp.tgt cpp.conf cpp-s.conf libivl_rt.a pch_O2/ivl_rt.hpp.gch
@@ -99,6 +107,12 @@ lz4_rt.o: $(VPI_SRCDIR)/lz4.c $(VPI_SRCDIR)/lz4.h | dep
 fastlz_rt.o: $(VPI_SRCDIR)/fastlz.c $(VPI_SRCDIR)/fastlz.h | dep
 	$(CC) $(RT_CFLAGS) -c $(VPI_SRCDIR)/fastlz.c -o $@
 
+lxt_write_rt.o: $(VPI_SRCDIR)/lxt_write.c $(VPI_SRCDIR)/lxt_write.h | dep
+	$(CC) $(RT_CFLAGS) -c $(VPI_SRCDIR)/lxt_write.c -o $@
+
+lxt2_write_rt.o: $(VPI_SRCDIR)/lxt2_write.c $(VPI_SRCDIR)/lxt2_write.h | dep
+	$(CC) $(RT_CFLAGS) -c $(VPI_SRCDIR)/lxt2_write.c -o $@
+
 libivl_rt.a: $(RT_O)
 	rm -f $@
 	$(AR) rcs $@ $(RT_O)
@@ -124,13 +138,15 @@ cpp.conf: $(srcdir)/cpp.conf.in Makefile
 	{ cat $(srcdir)/cpp.conf.in; \
 	  echo 'flag:IVL_CPP_LIBDIR=$(libdir)/ivl$(suffix)'; \
 	  echo 'flag:IVL_CPP_CXX=$(firstword $(CXX))'; \
-	  echo 'flag:IVL_CPP_HAVE_ZLIB=@HAVE_LIBZ@'; } > cpp.conf
+	  echo 'flag:IVL_CPP_HAVE_ZLIB=@HAVE_LIBZ@'; \
+	  echo 'flag:IVL_CPP_HAVE_BZ2=@HAVE_LIBBZ2@'; } > cpp.conf
 
 cpp-s.conf: $(srcdir)/cpp-s.conf.in Makefile
 	{ cat $(srcdir)/cpp-s.conf.in; \
 	  echo 'flag:IVL_CPP_LIBDIR=$(libdir)/ivl$(suffix)'; \
 	  echo 'flag:IVL_CPP_CXX=$(firstword $(CXX))'; \
-	  echo 'flag:IVL_CPP_HAVE_ZLIB=@HAVE_LIBZ@'; } > cpp-s.conf
+	  echo 'flag:IVL_CPP_HAVE_ZLIB=@HAVE_LIBZ@'; \
+	  echo 'flag:IVL_CPP_HAVE_BZ2=@HAVE_LIBBZ2@'; } > cpp-s.conf
 
 install: all installdirs installfiles
 

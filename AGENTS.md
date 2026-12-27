@@ -67,9 +67,14 @@ Run the compiled binary directly (`./sim_bin [flags]`):
 |---|---|
 | `-vcd` | Dump VCD waveforms (default when `$dumpvars` is present). |
 | `-fst` / `-fst-speed` | Dump parallel LZ4-compressed FST waveforms (fast, small). |
-| `-fst-space` / `-fst-space-speed` | Dump space-optimized FST waveforms (falls back gracefully to LZ4 under FTLC). |
-| `-none` / `-vcd-none` / `-fst-none` | Disable waveform dumping completely at runtime. |
+| `-fst-space` / `-fst-space-speed` / `-fst-speed-space` | Dump space-optimized FST waveforms (falls back gracefully to LZ4 under FTLC). |
+| `-lxt` / `-lxt-speed` / `-lxt-space` | Dump LXT waveforms (needs zlib and bzip2; `-lxt-space` compresses harder). |
+| `-lxt2` / `-lx2`, each also `-speed` / `-space` | Dump LXT2 waveforms (needs zlib; default name `dump.lx2`). |
+| `-none` / `-vcd-off` / `-vcd-none` / `-fst-none` / `-lxt-none` / `-lxt2-none` / `-lx2-none` | Disable waveform dumping completely at runtime. |
+| `IVERILOG_DUMPER=<vcd\|fst\|lxt\|lxt2\|lx2\|none>` | Environment variable selecting the format when no flag does. |
 | `+arg` / `+key=val` | Runtime plusargs (`$test$plusargs` / `$value$plusargs`). |
+
+LXT and LXT2 are written by the same `vpi/lxt_write.c` / `vpi/lxt2_write.c` as `vvp`. Executables built with FTLC (no `-lz`/`-lbz2`), or by a build without those libraries, exit with an error when asked for them; they never write another format instead.
 
 ---
 
@@ -80,7 +85,7 @@ Run the compiled binary directly (`./sim_bin [flags]`):
 - Full 4-state (`0/1/X/Z`) narrow (`1..64`-bit) and wide (`>64`-bit) vectors (`Vec4<W>`), `===`/`!==`, `casez`/`casex`, signed/unsigned arithmetic, shifts, and `?:` X-select blending.
 - Stratified IEEE 1364-2005 event regions (Active, Inactive `#0`, NBA `<=`, Monitor/Strobe, Postponed waveform dump).
 - Multi-driver `tri`/`wand`/`wor` nets with 8-level IEEE drive strengths, part-select continuous assigns, inertial `#delay` and `#(rise, fall, decay)` delays, transport NBA `<= #delay`, procedural `force`/`release` and `assign`/`deassign`.
-- Automatic/recursive functions, `$random`/`$urandom`, `$time`/`$realtime`/`$timeformat`/`%t`, `$finish`/`$stop`, `$display`/`$write`/`$strobe`/`$monitor`, `$dumpfile`/`$dumpvars` (VCD & parallel LZ4 FST).
+- Automatic/recursive functions, `$random`/`$urandom`, `$time`/`$realtime`/`$timeformat`/`%t`, `$finish`/`$stop`, `$display`/`$write`/`$strobe`/`$monitor`, `$dumpfile`/`$dumpvars` (VCD, parallel LZ4 FST, LXT & LXT2).
 
 ### Use `vvp` (`-O0` / default) for (clean `tgt-cpp: sorry:` list):
 `tgt-cpp` rejects unsupported constructs with `tgt-cpp: sorry: <reason>` and non-zero exit status. About a third of the non-VPI `ivtest` cases end this way. The list is not exhaustive:

@@ -1,6 +1,7 @@
 #include "ivl_rt.hpp"
 #include <cstdarg>
 
+#include <algorithm>
 #include <array>
 #include <ctime>
 #include <cctype>
@@ -9,6 +10,12 @@
 extern "C" {
 #include "fstapi.h"
 }
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+#include "lxt2_write.h"
+#endif
+#ifdef IVL_RT_HAVE_LXT
+#include "lxt_write.h"
 #endif
 
 namespace ivl_rt {
@@ -636,7 +643,7 @@ void FastGate1Engine::commit(void* sim, Scheduler& sched, uint32_t gid, uint32_t
 }
 
 // ---------------------------------------------------------------------------
-// Direct Postponed-Region VCD & LZ4 FST Waveform Dumper
+// Direct Postponed-Region VCD, LZ4 FST, LXT and LXT2 Waveform Dumper
 // ---------------------------------------------------------------------------
 static std::string make_vcd_id(uint32_t idx) {
     uint32_t v = idx + 1;
@@ -650,18 +657,81 @@ static std::string make_vcd_id(uint32_t idx) {
     return std::string(buf);
 }
 
+// The dumper flags of vpi/sys_table.c. -lx2* is a synonym for -lxt2*.
+static bool parse_dump_flag(const char* a, DumpFormat& format, bool& lxt_space) {
+    static const struct { const char* flag; DumpFormat format; } flags[] = {
+        {"-fst", DumpFormat::FST_LZ4},              {"-fst-speed", DumpFormat::FST_LZ4},
+        {"-fst-space", DumpFormat::FST_ZLIB},       {"-fst-space-speed", DumpFormat::FST_ZLIB},
+        {"-fst-speed-space", DumpFormat::FST_ZLIB}, {"-fst-none", DumpFormat::NONE},
+        {"-lxt", DumpFormat::LXT},                  {"-lxt-space", DumpFormat::LXT},
+        {"-lxt-speed", DumpFormat::LXT},            {"-lxt-none", DumpFormat::NONE},
+        {"-lxt2", DumpFormat::LXT2},                {"-lxt2-space", DumpFormat::LXT2},
+        {"-lxt2-speed", DumpFormat::LXT2},          {"-lxt2-none", DumpFormat::NONE},
+        {"-lx2", DumpFormat::LXT2},                 {"-lx2-space", DumpFormat::LXT2},
+        {"-lx2-speed", DumpFormat::LXT2},           {"-lx2-none", DumpFormat::NONE},
+        {"-vcd", DumpFormat::VCD},                  {"-vcd-off", DumpFormat::NONE},
+        {"-vcd-none", DumpFormat::NONE},            {"-none", DumpFormat::NONE},
+    };
+    for (const auto& f : flags) {
+        if (std::strcmp(a, f.flag) != 0) continue;
+        format = f.format;
+        // The last -lxt*-space or -lxt*-speed wins
+        if (std::strstr(a, "-space") && a[1] == 'l') lxt_space = true;
+        if (std::strstr(a, "-speed") && a[1] == 'l') lxt_space = false;
+        return true;
+    }
+    return false;
+}
+
+// IVERILOG_DUMPER selects the format when no flag does.
+static DumpFormat env_dump_format() {
+    const char* d = std::getenv("IVERILOG_DUMPER");
+    if (!d) return DumpFormat::VCD;
+    if (const char* eq = std::strchr(d, '=')) d = eq + 1;
+    static const struct { const char* name; DumpFormat format; } names[] = {
+        {"vcd", DumpFormat::VCD},       {"VCD", DumpFormat::VCD},
+        {"fst", DumpFormat::FST_LZ4},   {"FST", DumpFormat::FST_LZ4},
+        {"lxt", DumpFormat::LXT},       {"LXT", DumpFormat::LXT},
+        {"lxt2", DumpFormat::LXT2},     {"LXT2", DumpFormat::LXT2},
+        {"lx2", DumpFormat::LXT2},      {"LX2", DumpFormat::LXT2},
+        {"none", DumpFormat::NONE},     {"NONE", DumpFormat::NONE},
+    };
+    for (const auto& n : names) {
+        if (std::strcmp(d, n.name) == 0) return n.format;
+    }
+    std::printf("system.vpi: Unknown dumper format: %s, using VCD instead.\n", d);
+    return DumpFormat::VCD;
+}
+
+// Never write a different format than the one asked for.
+static void require_dump_format(DumpFormat format) {
+    const char* why = nullptr;
+#ifndef IVL_RT_HAVE_LXT2
+    if (format == DumpFormat::LXT2) why = "LXT2 support disabled since zlib not available";
+#endif
+#ifndef IVL_RT_HAVE_LXT
+    if (format == DumpFormat::LXT)
+#ifdef IVL_RT_HAVE_LXT2
+        why = "LXT support disabled since libbzip2 not available";
+#else
+        why = "LXT support disabled since zlib not available";
+#endif
+#endif
+#ifdef IVL_RT_FTLC
+    if (format == DumpFormat::LXT) why = "LXT support is not available in executables built with FTLC";
+    if (format == DumpFormat::LXT2) why = "LXT2 support is not available in executables built with FTLC";
+#endif
+    if (!why) return;
+    std::fprintf(stderr, "%s\n", why);
+    std::exit(1);
+}
+
 void WaveDumper::parse_args(int argc, char** argv) {
+    format = env_dump_format();
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
-        if (std::strcmp(a, "-fst") == 0 || std::strcmp(a, "-fst-speed") == 0) {
-            format = DumpFormat::FST_LZ4;
-        } else if (std::strcmp(a, "-fst-space") == 0 || std::strcmp(a, "-fst-space-speed") == 0) {
-            format = DumpFormat::FST_ZLIB;
-        } else if (std::strcmp(a, "-vcd") == 0) {
-            format = DumpFormat::VCD;
-        } else if (std::strcmp(a, "-none") == 0 || std::strcmp(a, "-vcd-none") == 0 ||
-                   std::strcmp(a, "-fst-none") == 0) {
-            format = DumpFormat::NONE;
+        if (parse_dump_flag(a, format, lxt_space)) {
+            continue;
         } else if (std::strncmp(a, "-dumpfile=", 10) == 0) {
             default_dump_path = a + 10;
         } else if (std::strcmp(a, "-no-date") == 0) {
@@ -670,6 +740,7 @@ void WaveDumper::parse_args(int argc, char** argv) {
             plusargs.emplace_back(a + 1);
         }
     }
+    require_dump_format(format);
 }
 
 bool WaveDumper::test_plusargs(const char* prefix) const {
@@ -758,19 +829,28 @@ static enum fstVarType fst_var_kind(uint8_t k) {
 #endif
 
 static const char* dump_title(DumpFormat f) {
-    return f == DumpFormat::VCD ? "VCD" : "FST";
+    switch (f) {
+        case DumpFormat::VCD: return "VCD";
+        case DumpFormat::LXT: return "LXT";
+        case DumpFormat::LXT2: return "LXT2";
+        default: return "FST";
+    }
 }
 
 // Same rule as upstream attach_suffix_to_filename()
 static std::string attach_suffix(std::string path, DumpFormat f) {
-    if (path.find('.') == std::string::npos) path += (f == DumpFormat::VCD) ? ".vcd" : ".fst";
+    if (path.find('.') == std::string::npos) {
+        path += (f == DumpFormat::VCD) ? ".vcd" : (f == DumpFormat::LXT) ? ".lxt"
+              : (f == DumpFormat::LXT2) ? ".lx2" : ".fst";
+    }
     return path;
 }
 
 static std::string escaped_name(const char* name) {
+    // is_escaped_id() in vpi/vcd_priv.c counts '$' as needing an escape
     bool esc = !(std::isalpha(static_cast<unsigned char>(*name)) || *name == '_');
     for (const char* p = name; *p && !esc; ++p)
-        esc = !(std::isalnum(static_cast<unsigned char>(*p)) || *p == '_' || *p == '$');
+        esc = !(std::isalnum(static_cast<unsigned char>(*p)) || *p == '_');
     return esc ? std::string("\\") + name : std::string(name);
 }
 
@@ -791,7 +871,61 @@ void WaveDumper::set_dumpfile(const char* path, const char* file, unsigned line)
     file_path = next;
 }
 
-void WaveDumper::open_file() {
+// Same settings as open_dumpfile() in vpi/sys_lxt.c and vpi/sys_lxt2.c
+void WaveDumper::open_lxt(const char* file, unsigned line) {
+#ifdef IVL_RT_HAVE_LXT
+    if (format == DumpFormat::LXT) {
+        lxt_ctx = lt_init(file_path.c_str());
+        if (!lxt_ctx) return;
+        std::printf("LXT info: dumpfile %s opened for output.\n", file_path.c_str());
+        lt_set_timescale(lxt_ctx, time_precision);
+        lt_set_initial_value(lxt_ctx, 'x');
+        lt_set_clock_compress(lxt_ctx);
+        opened = true;
+    }
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+    if (format == DumpFormat::LXT2) {
+        const off_t size_limit = 0x40000000UL;
+        off_t use_size_limit = size_limit;
+        lxt2_ctx = lxt2_wr_init(file_path.c_str());
+        if (const char* text = std::getenv("LXT_FILE_SIZE_LIMIT")) {
+            char* ep;
+            use_size_limit = std::strtoul(text, &ep, 0);
+            if (use_size_limit == 0 || ep[0] != 0) {
+                std::printf("LXT2 Warning: %s:%u: LXT_FILE_SIZE_LIMIT is invalid: %s\n", file, line, text);
+                use_size_limit = size_limit;
+            }
+        }
+        if (!lxt2_ctx) return;
+        std::printf("LXT2 info: dumpfile %s opened for output.\n", file_path.c_str());
+        lxt2_wr_set_timescale(lxt2_ctx, time_precision);
+        lxt2_wr_set_initial_value(lxt2_ctx, 'x');
+        lxt2_wr_set_compression_depth(lxt2_ctx, 4);
+        lxt2_wr_set_partial_on(lxt2_ctx, 1);
+        lxt2_wr_set_break_size(lxt2_ctx, use_size_limit);
+        opened = true;
+    }
+#endif
+    (void)file;
+    (void)line;
+}
+
+// The most effective compression, chosen once the signals are declared
+void WaveDumper::set_lxt_space() {
+    if (!lxt_space) return;
+#ifdef IVL_RT_HAVE_LXT
+    if (lxt_ctx) lt_set_no_interlace(lxt_ctx);
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+    if (lxt2_ctx) {
+        lxt2_wr_set_compression_depth(lxt2_ctx, 9);
+        lxt2_wr_set_partial_off(lxt2_ctx);
+    }
+#endif
+}
+
+void WaveDumper::open_file(const char* file, unsigned line) {
     if (file_path.empty()) file_path = attach_suffix(default_dump_path, format);
 
     static const char* units_names[] = {"s", "ms", "us", "ns", "ps", "fs"};
@@ -801,7 +935,9 @@ void WaveDumper::open_file() {
     while (prec > 0) { scale *= 10; prec--; }
     std::time_t wt = std::time(nullptr);
 
-    if (format == DumpFormat::VCD) {
+    if (is_lxt()) {
+        open_lxt(file, line);
+    } else if (format == DumpFormat::VCD) {
         vcd_fp = std::fopen(file_path.c_str(), "wb");
         if (!vcd_fp) {
             return;
@@ -859,12 +995,18 @@ void WaveDumper::grow_item_state() {
     vcd_ids.resize(items.size());
     fst_handles.resize(items.size(), 0);
     polled_last.resize(items.size());
+    lxt_syms.resize(items.size(), nullptr);
+    lxt_names.resize(items.size());
     scope_seen.resize(scopes.size(), 0);
 }
 
 bool WaveDumper::begin_dumpvars(uint64_t now, const char* file, unsigned line) {
-    if (format == DumpFormat::NONE) return false;
-    if (!opened) open_file();
+    if (format == DumpFormat::NONE) {
+        if (!opened) std::printf("VCD info: dumping is suppressed.\n"); // vpi/sys_vcdoff.c
+        opened = true;
+        return false;
+    }
+    if (!opened) open_file(file, line);
     if (!opened) {
         std::printf("%s Error: %s:%u: Unable to open %s for output.\n",
                     dump_title(format), file, line, file_path.c_str());
@@ -893,7 +1035,11 @@ std::string WaveDumper::full_name(int32_t sidx) const {
 
 void WaveDumper::set_scope(int32_t sidx) {
     const DumpScopeMeta& s = scopes[sidx];
-    if (vcd_fp) {
+    if (is_lxt()) {
+        lxt_prefix_len.push_back(lxt_prefix.size());
+        lxt_prefix += s.name;
+        lxt_prefix += '.';
+    } else if (vcd_fp) {
         vcd_puts("$scope ");
         vcd_puts(vcd_scope_kind_str(s.kind));
         vcd_putc(' ');
@@ -908,7 +1054,10 @@ void WaveDumper::set_scope(int32_t sidx) {
 }
 
 void WaveDumper::up_scope() {
-    if (vcd_fp) vcd_puts("$upscope $end\n");
+    if (is_lxt()) {
+        lxt_prefix.resize(lxt_prefix_len.back());
+        lxt_prefix_len.pop_back();
+    } else if (vcd_fp) vcd_puts("$upscope $end\n");
 #ifdef IVL_RT_HAVE_FST
     else if (fst_ctx) fstWriterSetUpscope(fst_ctx);
 #endif
@@ -922,18 +1071,52 @@ int WaveDumper::draw_scope(int32_t sidx) {
     return depth;
 }
 
+// The symbol_add / symbol_alias calls of scan_item() in vpi/sys_lxt*.c
+void WaveDumper::declare_lxt(uint32_t i, int32_t owner) {
+    const DumpItem& v = items[i];
+    std::string name = lxt_prefix + escaped_name(v.name);
+    int msb = v.has_range ? v.msb : int(v.width) - 1;
+    int lsb = v.has_range ? v.lsb : 0;
+    if (v.kind == 3) msb = lsb = 0; // upstream passes vpiSize-1, and reals have size 1
+#ifdef IVL_RT_HAVE_LXT
+    if (lxt_ctx) {
+        if (owner >= 0) lt_symbol_alias(lxt_ctx, lxt_names[owner].c_str(), name.c_str(), int(v.width) - 1, 0);
+        else lxt_syms[i] = lt_symbol_add(lxt_ctx, name.c_str(), 0, msb, lsb,
+                                         v.kind == 3 ? LT_SYM_F_DOUBLE : LT_SYM_F_BITS);
+    }
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+    if (lxt2_ctx) {
+        if (owner >= 0) lxt2_wr_symbol_alias(lxt2_ctx, lxt_names[owner].c_str(), name.c_str(), int(v.width) - 1, 0);
+        else lxt_syms[i] = lxt2_wr_symbol_add(lxt2_ctx, name.c_str(), 0, msb, lsb,
+                                              v.kind == 3 ? LXT2_WR_SYM_F_DOUBLE : LXT2_WR_SYM_F_BITS);
+    }
+#endif
+    (void)msb;
+    (void)lsb;
+    if (owner < 0) lxt_names[i] = std::move(name);
+}
+
 void WaveDumper::declare(uint32_t i) {
     const DumpItem& v = items[i];
     bool is_word = v.group == 5;
     bool is_param = v.kind == 5 || (v.group == 2 && v.kind == 3);
+    // LXT and LXT2 have no events or parameters, and never alias reals
+    if (is_lxt() && (v.group == 0 || v.group == 2)) {
+        std::printf("%s warning: $dumpvars: Unsupported parameter type (%s).\n",
+                    dump_title(format), v.group == 0 ? "vpiNamedEvent" : "vpiParameter");
+        return;
+    }
     int32_t owner = -1;
-    if (v.nex >= 0) {
+    if (v.nex >= 0 && !(is_lxt() && v.kind == 3)) {
         if (size_t(v.nex) >= nex_owner.size()) nex_owner.resize(size_t(v.nex) + 1, -1);
         owner = nex_owner[v.nex];
         if (owner < 0) nex_owner[v.nex] = int32_t(i);
     }
     std::string name = escaped_name(v.name);
-    if (vcd_fp) {
+    if (is_lxt()) {
+        declare_lxt(i, owner);
+    } else if (vcd_fp) {
         vcd_ids[i] = (owner >= 0) ? vcd_ids[owner] : make_vcd_id(id_seq++);
         char buf[64];
         std::snprintf(buf, sizeof(buf), "$var %s %u ", vcd_var_kind_str(v.kind),
@@ -969,15 +1152,16 @@ void WaveDumper::scan_scope(uint32_t depth, int32_t sidx) {
     if (depth == 0) return;
     bool nskip = scope_seen[sidx] != 0;
     if (nskip) {
-        std::printf("%s warning: ignoring signals in previously scanned scope %s.\n",
-                    dump_title(format), full_name(sidx).c_str());
+        std::printf("%s warning: ignoring signals in previously scanned scope %s%s\n",
+                    dump_title(format), full_name(sidx).c_str(), is_lxt() ? "" : ".");
     }
     scope_seen[sidx] = 1;
     set_scope(sidx);
     for (uint8_t group = 0; group < 5 && !nskip; ++group) {
         for (size_t i = 0; i < items.size(); ++i) {
             const DumpItem& v = items[i];
-            if (v.scope_idx == sidx && v.group == group && !is_listed(uint32_t(i))) declare(uint32_t(i));
+            if (v.scope_idx == sidx && v.group == group && !is_listed(uint32_t(i)) &&
+                !(is_lxt() && (group == 0 || group == 2))) declare(uint32_t(i));
         }
     }
     static constexpr uint8_t kOrder[] = {2, 5, 0, 3, 4, 1};
@@ -996,11 +1180,11 @@ static uint32_t dump_depth(int level) {
 
 void WaveDumper::dump_scope(int level, int32_t sidx) {
     if (sidx < 0) return;
-    if (scopes[sidx].kind == 6 && format == DumpFormat::VCD) {
+    if (scopes[sidx].kind == 6 && (format == DumpFormat::VCD || is_lxt())) {
         for (const DumpItem& v : items) {
-            if (v.scope_idx == sidx) {
-                std::printf("VCD warning: $dumpvars: Package (%s) is not dumpable with VCD.\n",
-                            full_name(sidx).c_str());
+            if (v.scope_idx == sidx && !(is_lxt() && (v.group == 0 || v.group == 2))) {
+                std::printf("%s warning: $dumpvars: Package (%s) is not dumpable with %s.\n",
+                            dump_title(format), full_name(sidx).c_str(), dump_title(format));
                 break;
             }
         }
@@ -1033,11 +1217,11 @@ bool WaveDumper::listed_item_ok(uint32_t item, int32_t check_scope) {
 
 void WaveDumper::dump_item(int level, uint32_t item) {
     (void)level;
-    if (!listed_item_ok(item, items[item].scope_idx)) return;
+    if (!is_lxt() && !listed_item_ok(item, items[item].scope_idx)) return;
     int dep = draw_scope(items[item].scope_idx);
     declare(item);
     while (dep--) up_scope();
-    listed.insert({items[item].scope_idx, items[item].name});
+    if (!is_lxt()) listed.insert({items[item].scope_idx, items[item].name});
 }
 
 void WaveDumper::dump_word(int level, uint32_t array, uint64_t word) {
@@ -1062,15 +1246,16 @@ void WaveDumper::dump_word(int level, uint32_t array, uint64_t word) {
     } else {
         item -= 1;
     }
-    if (!listed_item_ok(item, -1)) return;
+    if (!is_lxt() && !listed_item_ok(item, -1)) return;
     if (a.is_var) {
-        std::printf("%s warning: array word %s.%s will conflict with an escaped identifier.\n",
-                    dump_title(format), full_name(a.scope_idx).c_str(), items[item].name);
+        std::printf("%s warning: %sarray word %s.%s will conflict with an escaped identifier.\n",
+                    dump_title(format), is_lxt() ? "dumping " : "", full_name(a.scope_idx).c_str(),
+                    items[item].name);
     }
     int dep = draw_scope(a.scope_idx);
     declare(item);
     while (dep--) up_scope();
-    listed.insert({items[item].scope_idx, items[item].name});
+    if (!is_lxt()) listed.insert({items[item].scope_idx, items[item].name});
 }
 
 void WaveDumper::set_dumplimit(int64_t limit) {
@@ -1084,6 +1269,12 @@ void WaveDumper::set_dumplimit(int64_t limit) {
 bool WaveDumper::limit_reached() {
     if (dump_full) return true;
     if (vcd_fp) dump_full = std::ftell(vcd_fp) + long(vcd_pos) > dump_limit;
+#ifdef IVL_RT_HAVE_LXT
+    else if (lxt_ctx) dump_full = std::ftell(lxt_ctx->handle) > dump_limit;
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+    else if (lxt2_ctx) dump_full = std::ftell(lxt2_ctx->handle) > dump_limit;
+#endif
 #ifdef IVL_RT_HAVE_FST
     else if (fst_ctx) dump_full = fstWriterGetDumpSizeLimitReached(fst_ctx) != 0;
 #endif
@@ -1133,6 +1324,12 @@ void WaveDumper::stamp() {
     if (cur_time == last_time) return;
     last_time = cur_time;
     if (vcd_fp) vcd_time(cur_time);
+#ifdef IVL_RT_HAVE_LXT
+    else if (lxt_ctx) lt_set_time64(lxt_ctx, cur_time);
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+    else if (lxt2_ctx) lxt2_wr_set_time64(lxt2_ctx, cur_time);
+#endif
 #ifdef IVL_RT_HAVE_FST
     else if (fst_ctx) {
         if (format == DumpFormat::FST_LZ4 && fst_bytes_since_flush >= (4U << 20)) {
@@ -1148,13 +1345,18 @@ void WaveDumper::emit_item(void* sim, uint32_t i) {
     items[i].emit_fn(sim, *this, i);
 }
 
-// Emit every tracked value (checkpoint); upstream walks newest first.
+// Emit every tracked value (checkpoint); upstream walks newest first, except
+// for LXT2.
 void WaveDumper::emit_tracked(void* sim) {
     for (size_t k = tracked.size(); k > 0; --k) {
-        uint32_t i = tracked[k - 1];
+        uint32_t i = tracked[format == DumpFormat::LXT2 ? tracked.size() - k : k - 1];
         var_flags[i] = 1;
         polled_last[i].clear();
         emit_item(sim, i);
+    }
+    // LXT/LXT2 keep pending changes queued, so they are not queued twice
+    if (is_lxt()) {
+        for (uint32_t i : dirty_list) var_flags[i] = 2;
     }
 }
 
@@ -1175,6 +1377,7 @@ void WaveDumper::flush_rosync(void* sim, uint64_t now) {
         dumpvars_time = now;
         last_time = now;
         if (vcd_fp) vcd_puts("$enddefinitions $end\n");
+        set_lxt_space();
         for (uint32_t i : tracked) var_flags[i] = 1;
         if (!dump_off) {
             if (vcd_fp) {
@@ -1193,6 +1396,15 @@ void WaveDumper::flush_rosync(void* sim, uint64_t now) {
                 emit_tracked(sim);
             }
 #endif
+            if (is_lxt()) {
+#ifdef IVL_RT_HAVE_LXT
+                if (lxt_ctx) lt_set_time64(lxt_ctx, now);
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+                if (lxt2_ctx && now != 0) lxt2_wr_set_time64(lxt2_ctx, now);
+#endif
+                emit_tracked(sim);
+            }
         }
         dirty_list.clear();
         return;
@@ -1200,6 +1412,8 @@ void WaveDumper::flush_rosync(void* sim, uint64_t now) {
 
     if (!dirty_list.empty()) {
         stamp();
+        // The LXT dumpers write the newest change first
+        if (is_lxt()) std::reverse(dirty_list.begin(), dirty_list.end());
         for (uint32_t i : dirty_list) {
             var_flags[i] = 1;
             emit_item(sim, i);
@@ -1306,6 +1520,16 @@ void WaveDumper::emit_vec4_words(uint32_t vid, uint32_t width, const uint64_t* a
         fst_bytes_since_flush += width + 12;
     }
 #endif
+#ifdef IVL_RT_HAVE_LXT
+    else if (lxt_ctx) {
+        lt_emit_value_bit_string(lxt_ctx, static_cast<struct lt_symbol*>(lxt_syms[vid]), 0, p);
+    }
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+    else if (lxt2_ctx) {
+        lxt2_wr_emit_value_bit_string(lxt2_ctx, static_cast<struct lxt2_wr_symbol*>(lxt_syms[vid]), 0, p);
+    }
+#endif
 }
 
 void WaveDumper::emit_real(uint32_t vid, double val) {
@@ -1321,6 +1545,16 @@ void WaveDumper::emit_real(uint32_t vid, double val) {
     else if (fst_ctx) {
         fstWriterEmitValueChange(fst_ctx, fst_handles[vid], &val);
         fst_bytes_since_flush += 20;
+    }
+#endif
+#ifdef IVL_RT_HAVE_LXT
+    else if (lxt_ctx) {
+        lt_emit_value_double(lxt_ctx, static_cast<struct lt_symbol*>(lxt_syms[vid]), 0, val);
+    }
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+    else if (lxt2_ctx) {
+        lxt2_wr_emit_value_double(lxt2_ctx, static_cast<struct lxt2_wr_symbol*>(lxt_syms[vid]), 0, val);
     }
 #endif
 }
@@ -1359,6 +1593,26 @@ void WaveDumper::set_dumpoff(void* sim, uint64_t now) {
         }
         vcd_puts("$end\n");
     }
+    if (is_lxt()) {
+#ifdef IVL_RT_HAVE_LXT
+        if (lxt_ctx) lt_set_dumpoff(lxt_ctx);
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+        if (lxt2_ctx) lxt2_wr_set_dumpoff(lxt2_ctx);
+#endif
+        static char x[] = "x";
+        for (size_t k = tracked.size(); k > 0; --k) {
+            uint32_t i = tracked[format == DumpFormat::LXT2 ? tracked.size() - k : k - 1];
+            if (items[i].kind == 3) continue;
+#ifdef IVL_RT_HAVE_LXT
+            if (lxt_ctx) lt_emit_value_bit_string(lxt_ctx, static_cast<struct lt_symbol*>(lxt_syms[i]), 0, x);
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+            if (lxt2_ctx) lxt2_wr_emit_value_bit_string(lxt2_ctx, static_cast<struct lxt2_wr_symbol*>(lxt_syms[i]), 0, x);
+#endif
+        }
+        (void)x;
+    }
 #ifdef IVL_RT_HAVE_FST
     else if (fst_ctx) {
         fstWriterEmitDumpActive(fst_ctx, 0);
@@ -1384,7 +1638,13 @@ void WaveDumper::set_dumpon(void* sim, uint64_t now) {
     if (status != 2) return;
     cur_time = now;
     stamp();
-    dirty_list.clear();
+    if (!is_lxt()) dirty_list.clear();
+#ifdef IVL_RT_HAVE_LXT
+    if (lxt_ctx) lt_set_dumpon(lxt_ctx);
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+    if (lxt2_ctx) lxt2_wr_set_dumpon(lxt2_ctx);
+#endif
     if (vcd_fp) vcd_puts("$dumpon\n");
 #ifdef IVL_RT_HAVE_FST
     else if (fst_ctx) fstWriterEmitDumpActive(fst_ctx, 1);
@@ -1397,7 +1657,7 @@ void WaveDumper::dumpall(void* sim, uint64_t now) {
     if (status != 2 || dump_off) return;
     cur_time = now;
     stamp();
-    dirty_list.clear();
+    if (!is_lxt()) dirty_list.clear();
     if (vcd_fp) vcd_puts("$dumpall\n");
     emit_tracked(sim);
     if (vcd_fp) vcd_puts("$end\n");
@@ -1418,9 +1678,13 @@ void WaveDumper::dumpflush() {
         fstWriterFlushContext(fst_ctx);
     }
 #endif
+#ifdef IVL_RT_HAVE_LXT2
+    if (lxt2_ctx) lxt2_wr_flush(lxt2_ctx);
+#endif
 }
 
 void WaveDumper::close(uint64_t now) {
+    if (status == 1) set_lxt_space();
     if (status == 2 && !dump_off && !dump_full) {
         cur_time = now;
         stamp();
@@ -1434,6 +1698,18 @@ void WaveDumper::close(uint64_t now) {
     if (fst_ctx) {
         fstWriterClose(fst_ctx);
         fst_ctx = nullptr;
+    }
+#endif
+#ifdef IVL_RT_HAVE_LXT
+    if (lxt_ctx) {
+        lt_close(lxt_ctx);
+        lxt_ctx = nullptr;
+    }
+#endif
+#ifdef IVL_RT_HAVE_LXT2
+    if (lxt2_ctx) {
+        lxt2_wr_close(lxt2_ctx);
+        lxt2_ctx = nullptr;
     }
 #endif
 }

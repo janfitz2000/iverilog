@@ -1,0 +1,6 @@
+LXT info: dumpfile work/tgtcpp_lxt.lxt opened for output.
+LXT warning: dumping array word top.mem[1] will conflict with an escaped identifier.
+LXT warning: $dumpvars: Unsupported parameter type (vpiNamedEvent).
+LXT warning: ./ivltests/tgtcpp_lxt.v:18: $dumpfile called after $dumpvars started,
+                                         using existing file (work/tgtcpp_lxt.lxt).
+PASSED
