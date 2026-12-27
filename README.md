@@ -3,32 +3,106 @@
 This fork extends upstream Icarus Verilog with a **dual-mode execution architecture**:
 
 - **Default / `-O0` (`vvp` interpreter):** the upstream flow with O(N²) compiler fixes (`ivl`), `vvp` runtime hot-path optimizations (measured 1.27× geomean on the core benchmarks), and LZ4-default FST waveform compression. Tested 2026-12-27: 1945/1945 `vvp_reg` and 83/83 `vpi_reg`.
-- **`-O1` / `-O2` / `-O3` / `-t cpp` (`tgt-cpp` C++20 AOT backend):** Compiles Verilog designs into native C++20 simulation executables. With `g++`, simulation measured **6×–54×** faster than upstream `vvp` on the repository's benchmarks (16.9× core geomean), but compiling takes 0.4–6 s there, so **short simulations are slower end to end than `vvp`**. **FTLC** (`-pCXX=ftlc` / `IVL_CPP_CXX=ftlc`) is an optional faster compiler; its speed figures are reported by the author and not independently verified. About a third of `ivtest` cases are rejected with `tgt-cpp: sorry:`.
+- **`-O1` / `-O2` / `-O3` / `-t cpp` (`tgt-cpp` C++20 AOT backend):** Compiles Verilog designs into native C++20 simulation executables. With `g++`, simulation measured **6×–54×** faster than upstream `vvp` on the repository's benchmarks (16.9× core geomean), but compiling takes 0.4–6 s there, so **short simulations are slower end to end than `vvp`**. **FTLC** (`-pCXX=ftlc` / `IVL_CPP_CXX=ftlc`) is an optional faster compiler; see below. About a third of `ivtest` cases are rejected with `tgt-cpp: sorry:`.
 
 For build isolation rules, full CLI reference, architecture map, and test/benchmark workflows, see **[`AGENTS.md`](AGENTS.md)**.
 
-### Quick Start
+### Install
+
+Linux is what this fork is tested on. The Windows (MSYS2) CI jobs currently fail to build `tgt-cpp`; use upstream Icarus Verilog there.
 
 ```bash
-# Default interpreted mode (vvp, upstream language + VPI coverage)
-iverilog -O0 -o sim.vvp design.v
-vvp sim.vvp
+sudo apt-get install -y build-essential autoconf automake bison flex gperf zlib1g-dev libbz2-dev
 
-# AOT compiled mode (tgt-cpp with g++ -O2, produces native executable directly)
-iverilog -O2 -o sim_bin design.v
-./sim_bin            # VCD output (default when $dumpvars is used)
-./sim_bin -fst       # Parallel LZ4 FST output
-./sim_bin -none      # Disable waveform dumping
-
-# Ultra-fast AOT compilation with FTLC (explicit opt-in)
-iverilog -t cpp -pCXX=ftlc -o sim_bin design.v
-# or via environment variable:
-IVL_CPP_CXX=ftlc iverilog -O2 -o sim_bin design.v
+git clone https://github.com/janfitz2000/iverilog.git
+cd iverilog
+sh autoconf.sh
+mkdir ../iverilog-build && cd ../iverilog-build
+../iverilog/configure --prefix="$HOME/iverilog-install"
+make -j"$(nproc)"
+make install
+export PATH="$HOME/iverilog-install/bin:$PATH"
 ```
+
+Compiled mode runs `g++` (C++20) each time you build a design, so `g++` must also be on the machine where you use it. `zlib` and `bzip2` are needed for LXT dumps.
+
+### Quick Start
+
+```verilog
+// counter.v
+module counter;
+  reg clk = 0;
+  reg [31:0] n = 0;
+  always #5 clk = ~clk;
+  always @(posedge clk) n <= n + 1;
+  initial begin
+    $dumpfile("counter.out");
+    $dumpvars(0, counter);
+    #1000 $display("n = %0d", n);
+    $finish;
+  end
+endmodule
+```
+
+```bash
+# Interpreted mode (default)
+iverilog -o counter.vvp counter.v
+vvp counter.vvp
+
+# Compiled mode: -O1, -O2 or -O3 produces a native executable
+iverilog -O2 -o counter counter.v
+./counter            # VCD waveforms (default)
+./counter -fst       # FST waveforms (LZ4)
+./counter -lxt2      # LXT2 waveforms (-lxt for LXT)
+./counter -none      # no waveforms
+```
+
+The dump file name comes from `$dumpfile`; the flag only selects the format. `+name=value` plusargs are passed on the same command line.
+
+### Which Mode to Use
+
+| Situation | Mode |
+|---|---|
+| Takes under about 5 s in `vvp` | `vvp`: compiling costs more than it saves |
+| Longer runs, or one build run many times | Compiled (`-O2`) |
+| Very large designs | Compiled only for very long runs: the `N=1024` scaling netlist took `g++` about 2 minutes at `-O2` and 1 minute at `-O1` |
+| VPI/cocotb, or `tgt-cpp: sorry:` appears | `vvp` |
 
 ### Supported Features (`tgt-cpp`)
 
-`tgt-cpp` implements IEEE 1364-2005 4-state (`0/1/X/Z`) narrow and wide vectors, stratified event regions (`=`, `#0`, `<=`, `$strobe`, Postponed VCD/FST), multi-driver `tri`/`wand`/`wor` nets with 8-level drive strengths, inertial `#delay` / `#(rise, fall, decay)` and transport NBA delays, `force`/`release`, `assign`/`deassign`, recursive `function automatic`, `$random`/`$urandom`, `$realtime`/`$timeformat`/`%t`, and parallel LZ4 FST / VCD dumping. Unsupported constructs (VPI/cocotb, `$error`/`$fatal`/`$info`/`$warning`, `void` functions, event-controlled non-blocking assignments, UDPs, MOS/tran switches, specify timing checks, file I/O / `$readmemh`, SV classes/queues/strings, non-local `disable`, `fork/join_any`/`join_none`, suspending automatic tasks) are meant to fail with `tgt-cpp: sorry:` so you can fall back to `-O0` (`vvp`).
+- 4-state (`0/1/X/Z`) vectors of any width, signed and unsigned arithmetic, `casez`/`casex`
+- IEEE 1364-2005 event regions: `=`, `#0`, `<=`, `$strobe`, `$monitor`
+- Multi-driver `tri`/`wand`/`wor` nets with drive strengths
+- Inertial `#delay` / `#(rise, fall, decay)` and transport NBA delays
+- `force`/`release`, `assign`/`deassign`, `fork`/`join`, `function automatic`
+- `$random`/`$urandom`, `$realtime`/`$timeformat`/`%t`, plusargs
+- VCD, FST, LXT and LXT2 dumping
+
+Not supported; these are meant to stop with `tgt-cpp: sorry:` so you can fall back to `vvp`:
+
+- `$readmemh`/`$readmemb` and file I/O
+- `$error`/`$fatal`/`$warning`/`$info`
+- `void` functions, automatic tasks that suspend, `disable` of a block or task outside functions
+- `fork`/`join_any`/`join_none`, event-controlled non-blocking assignments
+- SystemVerilog classes, queues, dynamic arrays and strings
+- UDPs, MOS/`tran` switches, specify blocks and timing checks
+- VPI modules and cocotb
+
+If a compiled program gives a wrong result without a `sorry`, that is a bug.
+
+### Optional: FTLC
+
+FTLC is an alternative, faster-building C++ compiler, selected with `-pCXX=ftlc` or `IVL_CPP_CXX=ftlc`:
+
+```bash
+iverilog -t cpp -pCXX=ftlc -o counter counter.v
+```
+
+Its speed figures come from the author, and the fixes since `7094b7f` have not been tested with it. LXT and LXT2 dumps are not available in FTLC builds; asking for one exits with an error.
+
+### Testing
+
+`make check` in the build directory is a quick smoke test. The full regression suites, fuzzer and benchmarks are described in [`AGENTS.md`](AGENTS.md#exact-test--benchmark-commands), with the latest results.
 
 ---
 
