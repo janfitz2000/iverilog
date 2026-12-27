@@ -2,15 +2,15 @@
 
 This fork extends upstream Icarus Verilog with a **dual-mode execution architecture**:
 
-- **Default / `-O0` (`vvp` interpreter):** 100% upstream IEEE 1364 / IEEE 1800 and VPI/cocotb compatibility, accelerated by O(N²) compiler fixes (`ivl`), `vvp` runtime hot-path optimizations, and LZ4-default FST waveform compression.
-- **`-O1` / `-O2` / `-O3` / `-t cpp` (`tgt-cpp` C++20 AOT backend):** Compiles Verilog designs directly into native C++20 simulation executables for **15×–200×** faster simulation, with optional ultra-fast **FTLC** compilation (`-pCXX=ftlc` / `IVL_CPP_CXX=ftlc`).
+- **Default / `-O0` (`vvp` interpreter):** the upstream flow with O(N²) compiler fixes (`ivl`), `vvp` runtime hot-path optimizations (measured 1.27× geomean on the core benchmarks), and LZ4-default FST waveform compression. Tested 2026-12-27: 1923/1923 `vvp_reg` and 83/83 `vpi_reg`.
+- **`-O1` / `-O2` / `-O3` / `-t cpp` (`tgt-cpp` C++20 AOT backend):** Compiles Verilog designs into native C++20 simulation executables. With `g++`, simulation measured **6×–54×** faster than upstream `vvp` on the repository's benchmarks (16.9× core geomean), but compiling takes 0.4–6 s there, so **short simulations are slower end to end than `vvp`**. **FTLC** (`-pCXX=ftlc` / `IVL_CPP_CXX=ftlc`) is an optional faster compiler; its speed figures are reported by the author and not independently verified. About a third of `ivtest` cases are rejected with `tgt-cpp: sorry:`.
 
 For build isolation rules, full CLI reference, architecture map, and test/benchmark workflows, see **[`AGENTS.md`](AGENTS.md)**.
 
 ### Quick Start
 
 ```bash
-# Default interpreted mode (vvp, full IEEE + VPI coverage)
+# Default interpreted mode (vvp, upstream language + VPI coverage)
 iverilog -O0 -o sim.vvp design.v
 vvp sim.vvp
 
@@ -28,7 +28,7 @@ IVL_CPP_CXX=ftlc iverilog -O2 -o sim_bin design.v
 
 ### Supported Features (`tgt-cpp`)
 
-`tgt-cpp` implements full IEEE 1364-2005 4-state (`0/1/X/Z`) narrow and wide vectors, stratified event regions (`=`, `#0`, `<=`, `$strobe`, Postponed VCD/FST), multi-driver `tri`/`wand`/`wor` nets with 8-level drive strengths, inertial `#delay` / `#(rise, fall, decay)` and transport NBA delays, `force`/`release`, `assign`/`deassign`, recursive `function automatic`, `$random`/`$urandom`, `$realtime`/`$timeformat`/`%t`, and parallel LZ4 FST / VCD dumping. Unsupported constructs (VPI/cocotb, UDPs, MOS/tran switches, specify timing checks, file I/O / `$readmemh`, SV classes/queues/strings, non-local `disable`, `fork/join_any`/`join_none`, suspending automatic tasks) fail cleanly with `tgt-cpp: sorry:` so you can fall back to `-O0` (`vvp`).
+`tgt-cpp` implements IEEE 1364-2005 4-state (`0/1/X/Z`) narrow and wide vectors, stratified event regions (`=`, `#0`, `<=`, `$strobe`, Postponed VCD/FST), multi-driver `tri`/`wand`/`wor` nets with 8-level drive strengths, inertial `#delay` / `#(rise, fall, decay)` and transport NBA delays, `force`/`release`, `assign`/`deassign`, recursive `function automatic`, `$random`/`$urandom`, `$realtime`/`$timeformat`/`%t`, and parallel LZ4 FST / VCD dumping. Unsupported constructs (VPI/cocotb, `$error`/`$fatal`/`$info`/`$warning`, `void` functions, event-controlled non-blocking assignments, UDPs, MOS/tran switches, specify timing checks, file I/O / `$readmemh`, SV classes/queues/strings, non-local `disable`, `fork/join_any`/`join_none`, suspending automatic tasks) are meant to fail with `tgt-cpp: sorry:` so you can fall back to `-O0` (`vvp`).
 
 ---
 

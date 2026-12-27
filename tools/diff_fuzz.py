@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 """Differential equivalence fuzzer comparing baseline vs candidate Icarus Verilog.
 
-Generates deterministic seeded IEEE 1364-2005 Verilog testbenches exercising:
+Two generators, selected with --mode (default: both), each deterministic per seed:
+
+"random" builds structurally random designs: random declarations (1..200 bits,
+signed or unsigned), nested expressions, continuous assigns, always @* blocks
+and clocked non-blocking assignments. It compares stdout only.
+
+"template" is one fixed testbench in which only literals and a few widths vary.
+It compares stdout, the VCD value trace and (if fst2vcd is on PATH) the FST
+value trace, and exercises:
 - Stratified event regions (=, #0, <=, $strobe, $display)
 - 4-state 0/1/X/Z arithmetic (+, -, *), bitwise, shifts, ? : X-select blend, ===/!==, casez/casex
 - Multi-driver tri/wand/wor nets with strong/pull/weak strengths and bufif1
@@ -12,14 +20,23 @@ Generates deterministic seeded IEEE 1364-2005 Verilog testbenches exercising:
 - Part-select continuous assign with mixed drive strengths and #(rise, fall, decay)
 - %t with $realtime and $timeformat(-9, 2, " ns", 12)
 - Early $finish(0) followed by $display("SHOULD_NOT_RUN") and recursive function automatic
-- VCD ($dumpvars) canonical value-trace equivalence and FST (-fst) smoke verification
+- VCD ($dumpvars) canonical value-trace equivalence and FST (-fst) equivalence
+
+The reproducer directory of a failing seed is kept and its path is printed.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
+
+COMPILE_TIMEOUT = 600
+SIM_TIMEOUT = 120
+
+RANDOM_WIDTHS = (1, 3, 8, 16, 31, 32, 33, 63, 64, 65, 100, 128, 130, 200)
 
 
 def rand_lit(rng, width):
@@ -196,6 +213,172 @@ def gen_testbench(seed, dump_path):
     return "\n".join(lines) + "\n"
 
 
+class _RandomDesign:
+    """Structurally random, race-free design.
+
+    Constructs that trip known upstream (baseline) bugs are never generated; each
+    restriction is commented where it is applied. Because no $monitor, force,
+    release or gate primitive is emitted at all, the upstream "duplicate $monitor
+    lines around force/release" and "buf of z gives z" bugs cannot be reached.
+    """
+
+    def __init__(self, seed):
+        self.rng = random.Random(seed)
+        self.vars = [
+            (f"v{i}", self.rng.choice(RANDOM_WIDTHS), self.rng.random() < 0.4)
+            for i in range(8)
+        ]
+
+    def lit(self, width=None):
+        r = self.rng
+        width = width or r.choice(RANDOM_WIDTHS)
+        digits = "01xz" if r.random() < 0.12 else "01"
+        sign = "s" if r.random() < 0.3 else ""
+        return f"{width}'{sign}b" + "".join(r.choice(digits) for _ in range(width))
+
+    def const(self):
+        """A constant operand: a binary literal or a signed 32-bit decimal.
+
+        Always sized, because unsized constants are illegal in concatenations.
+        """
+        r = self.rng
+        if r.random() < 0.5:
+            width = r.choice(RANDOM_WIDTHS)
+            return self.lit(width), width
+        return f"32'sd{r.choice([0, 2, 3, 7, 100, 12345, r.randrange(1 << 31)])}", 32
+
+    def leaf(self):
+        r = self.rng
+        name, width, _signed = r.choice(self.vars)
+        k = r.random()
+        if k < 0.6 or (k >= 0.8 and width == 1):
+            return name, width
+        if k < 0.8:
+            return self.const()
+        # Upstream truncates a part-select index to 32 bits, so select bases are
+        # only ever small in-range constants, never expressions.
+        if k < 0.9:
+            return f"{name}[{r.randrange(width)}]", 1
+        part = r.randint(1, width)
+        return f"{name}[{r.randint(0, width - part)} +: {part}]", part
+
+    def shift_amount(self):
+        # Upstream mishandles a shift by a huge wide value, so the amount is
+        # always narrow: a small constant, at most 8 selected bits, or 1 bit.
+        r = self.rng
+        name, width, _signed = r.choice(self.vars)
+        k = r.random()
+        if k < 0.4:
+            return str(r.randint(0, 70))
+        if k < 0.8 and width > 1:
+            part = r.randint(1, min(8, width))
+            return f"{name}[{r.randint(0, width - part)} +: {part}]"
+        return f"(!{name})"
+
+    def expr(self, depth):
+        """Return (text, approximate self-determined width)."""
+        r = self.rng
+        if depth == 0 or r.random() < 0.1:
+            return self.leaf()
+        k = r.randrange(18)
+        if k < 4:
+            op = r.choice(["+", "-", "*", "&", "|", "^", "~^"])
+            a, wa = self.expr(depth - 1)
+            b, wb = self.expr(depth - 1)
+            return f"({a} {op} {b})", max(wa, wb)
+        if k < 7:
+            op = r.choice(["/", "%"])
+            a, wa = self.const() if r.random() < 0.5 else self.expr(depth - 1)
+            b, wb = self.expr(depth - 1)
+            # Upstream returns 0 for (wide all-ones / 1). Clearing bit 0 keeps the
+            # divisor from ever being 1 (it can still be 0, x or negative) and
+            # does not change the signedness of the expression.
+            return f"({a} {op} (({b}) & ~2'sd1))", max(wa, wb, 2)
+        if k < 9:
+            a, wa = self.expr(depth - 1)
+            return f"({a} {r.choice(['<<', '>>', '<<<', '>>>'])} {self.shift_amount()})", wa
+        if k < 11:
+            op = r.choice(["==", "!=", "===", "!==", "<", "<=", ">", ">=", "&&", "||"])
+            return f"({self.expr(depth - 1)[0]} {op} {self.expr(depth - 1)[0]})", 1
+        if k < 13:
+            c = self.expr(depth - 1)[0]
+            a, wa = self.expr(depth - 1)
+            b, wb = self.expr(depth - 1)
+            return f"({c} ? {a} : {b})", max(wa, wb)
+        if k == 13:
+            op = r.choice(["~", "-", "+"])
+            a, wa = self.expr(depth - 1)
+            return f"({op}({a}))", wa
+        if k == 14:
+            op = r.choice(["!", "&", "|", "^", "~&", "~|", "~^"])
+            return f"({op}({self.expr(depth - 1)[0]}))", 1
+        if k < 17:
+            parts = [self.expr(depth - 1) for _ in range(2)]
+            count = r.randint(1, 3) if k == 16 else 1
+            width = count * sum(w for _t, w in parts)
+            if width > 600:
+                return parts[0]
+            text = "{" + ", ".join(t for t, _w in parts) + "}"
+            return (f"{{{count}{text}}}" if k == 16 else text), width
+        a, wa = self.expr(depth - 1)
+        return f"{r.choice(['$signed', '$unsigned'])}({a})", wa
+
+    def decl(self):
+        signed = "signed " if self.rng.random() < 0.4 else ""
+        return f"{signed}[{self.rng.choice(RANDOM_WIDTHS) - 1}:0]"
+
+    def generate(self, items=8, steps=10):
+        r = self.rng
+        out = ["module tb;"]
+        for name, width, signed in self.vars:
+            out.append(f"  reg {'signed ' if signed else ''}[{width - 1}:0] {name};")
+        out.append("  reg clk;")
+        for i in range(items):
+            out.append(f"  wire {self.decl()} c{i};")
+            out.append(f"  assign c{i} = {self.expr(3)[0]};")
+            out.append(f"  reg {self.decl()} p{i};")
+            out.append(f"  always @* p{i} = {r.choice(self.vars)[0]} ^ {self.expr(3)[0]};")
+            out.append(f"  reg {self.decl()} q{i};")
+        for i in range(items):
+            # NBAs on one edge all read pre-edge values, so reading q is race-free.
+            rhs = self.expr(2)[0]
+            other = f"{r.choice('cpq')}{r.randrange(items)}"
+            out.append(f"  always @(posedge clk) q{i} <= {rhs} + {other};")
+        # The initial #1 lets every always block reach its event control first.
+        out.append("  initial begin")
+        out.append("    clk = 0;")
+        out.append("    #1;")
+        for step in range(steps):
+            for name, width, _signed in self.vars:
+                k = r.random()
+                if k < 0.6:
+                    value = self.lit(width)
+                elif k < 0.85:
+                    value = str(r.randrange(1000))
+                else:
+                    value = r.choice(["0", "1", "-1", "-7"])
+                out.append(f"    {name} = {value};")
+            if step % 3 == 0:
+                name, width, _signed = r.choice(self.vars)
+                base = r.choice([0, 1, 2])
+                if width > 1:
+                    # May run past the MSB; those bits are dropped.
+                    out.append(f"    {name}[{base} +: {r.randint(1, width)}] = {self.expr(2)[0]};")
+            out.append("    #1 clk = 1;")
+            out.append("    #1 clk = 0;")
+            out.append("    #1;")
+            for i in range(items):
+                out.append(f'    $display("{step}.{i} %b %b %b %0d", c{i}, p{i}, q{i}, c{i});')
+            out.append(f'    $display("{step} %b", {self.expr(4)[0]});')
+        out.append("  end")
+        out.append("endmodule")
+        return "\n".join(out) + "\n"
+
+
+def gen_random(seed):
+    return _RandomDesign(seed).generate()
+
+
 def _strip_vcd_range(ref_tokens):
     """Normalize VCD $var reference tokens (e.g. ['a', '[7:0]'] or ['a[7:0]']) to base signal name."""
     if not ref_tokens:
@@ -338,63 +521,137 @@ def filter_stdout(text):
     ) + "\n"
 
 
-def run_one(prefix, src_path, vcd_path, fst_path, tmpdir, mode="vvp", candidate_cxx=None):
+def _run(cmd, cwd, timeout):
+    """Run one step; raise with its stderr if it fails or times out."""
+    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                         errors="replace", timeout=timeout)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"rc={res.returncode}: {' '.join(cmd)}\n{(res.stderr or res.stdout)[-1500:]}"
+        )
+    return res
+
+
+def run_sim(prefix, src_path, outdir, name, mode="vvp", candidate_cxx=None, sim_args=()):
+    """Compile src_path under prefix, run it and return the filtered stdout."""
     ivl = os.path.join(prefix, "bin", "iverilog")
-    vvp = os.path.join(prefix, "bin", "vvp")
     lib_dir = os.path.join(prefix, "lib", "ivl")
-    cxx_flags = [f"-pCXX={candidate_cxx}"] if (mode == "cpp" and candidate_cxx) else []
-
+    out = os.path.join(outdir, name)
     if mode == "cpp":
-        bin_out = os.path.join(tmpdir, "sim_cpp")
-        subprocess.run(
-            [ivl, "-B", lib_dir, "-t", "cpp"] + cxx_flags + ["-o", bin_out, src_path],
-            check=True, capture_output=True, text=True,
-        )
-        res_vcd = subprocess.run([bin_out], check=True, capture_output=True, text=True)
+        cxx_flags = [f"-pCXX={candidate_cxx}"] if candidate_cxx else []
+        _run([ivl, "-B", lib_dir, "-t", "cpp"] + cxx_flags + ["-o", out, src_path],
+             outdir, COMPILE_TIMEOUT)
+        cmd = [out]
     else:
-        vvp_out = os.path.join(tmpdir, "sim.vvp")
-        subprocess.run(
-            [ivl, "-B", lib_dir, "-o", vvp_out, src_path],
-            check=True, capture_output=True, text=True,
-        )
-        res_vcd = subprocess.run(
-            [vvp, "-M-", "-M", lib_dir, vvp_out],
-            check=True, capture_output=True, text=True,
-        )
+        _run([ivl, "-B", lib_dir, "-o", out, src_path], outdir, COMPILE_TIMEOUT)
+        cmd = [os.path.join(prefix, "bin", "vvp"), "-M-", "-M", lib_dir, out]
+    return filter_stdout(_run(cmd + list(sim_args), outdir, SIM_TIMEOUT).stdout)
 
+
+def run_one(prefix, src_path, vcd_path, fst_path, tmpdir, mode="vvp", candidate_cxx=None):
+    """Run a template testbench with VCD and FST dumping.
+
+    Returns (stdout, VCD trace, FST trace); the FST trace is None without fst2vcd.
+    """
+    out_vcd = run_sim(prefix, src_path, tmpdir, "sim_vcd", mode, candidate_cxx)
     vcd_events = canonicalize_vcd(vcd_path)
-    out_vcd = filter_stdout(res_vcd.stdout)
 
-    # Also verify FST dump mode runs cleanly and produces identical stdout
     src_fst = src_path + ".fst.v"
     with open(src_path, "r") as fin, open(src_fst, "w") as fout:
         fout.write(fin.read().replace(vcd_path, fst_path))
-
-    if mode == "cpp":
-        bin_fst = os.path.join(tmpdir, "sim_fst_cpp")
-        subprocess.run(
-            [ivl, "-B", lib_dir, "-t", "cpp"] + cxx_flags + ["-o", bin_fst, src_fst],
-            check=True, capture_output=True, text=True,
-        )
-        res_fst = subprocess.run([bin_fst, "-fst"], check=True, capture_output=True, text=True)
-    else:
-        vvp_fst = os.path.join(tmpdir, "sim_fst.vvp")
-        subprocess.run(
-            [ivl, "-B", lib_dir, "-o", vvp_fst, src_fst],
-            check=True, capture_output=True, text=True,
-        )
-        res_fst = subprocess.run(
-            [vvp, "-M-", "-M", lib_dir, vvp_fst, "-fst"],
-            check=True, capture_output=True, text=True,
-        )
-
-    out_fst = filter_stdout(res_fst.stdout)
+    out_fst = run_sim(prefix, src_fst, tmpdir, "sim_fst", mode, candidate_cxx, ["-fst"])
     if out_fst != out_vcd:
         raise RuntimeError(f"FST stdout differed from VCD stdout under {prefix} (mode={mode})")
     if not os.path.exists(fst_path) or os.path.getsize(fst_path) == 0:
         raise RuntimeError(f"FST file missing or empty under {prefix} (mode={mode})")
 
-    return out_vcd, vcd_events
+    fst_events = None
+    fst2vcd = shutil.which("fst2vcd")
+    if fst2vcd:
+        converted = fst_path + ".vcd"
+        _run([fst2vcd, "-f", fst_path, "-o", converted], tmpdir, SIM_TIMEOUT)
+        fst_events = canonicalize_vcd(converted)
+        if not fst_events:
+            raise RuntimeError(f"fst2vcd produced no value changes from {fst_path}")
+
+    return out_vcd, vcd_events, fst_events
+
+
+def _first_line_diff(base, cand):
+    b_lines, c_lines = base.splitlines(), cand.splitlines()
+    for idx, (b, c) in enumerate(zip(b_lines, c_lines)):
+        if b != c:
+            return f"  line {idx + 1}:\n    base={b[:200]}\n    cand={c[:200]}"
+    return f"  line counts differ: base={len(b_lines)} cand={len(c_lines)}"
+
+
+def _compare_trace(kind, base, cand):
+    if base == cand:
+        return
+    detail = f"{kind} trace mismatch (base={len(base)} vs cand={len(cand)} timesteps)"
+    for idx, (be, ce) in enumerate(zip(base, cand)):
+        if be != ce:
+            changed = sorted(set(be[1]) ^ set(ce[1]))[:6]
+            detail += f"\n  first diff at idx={idx}, time {be[0]} vs {ce[0]}: {changed}"
+            break
+    raise RuntimeError(detail)
+
+
+def check_template(seed, tmpdir, args):
+    paths = {}
+    for side in ("base", "cand"):
+        d = os.path.join(tmpdir, side)
+        os.makedirs(d)
+        vcd = os.path.join(d, "out.vcd")
+        src = os.path.join(d, "tb.v")
+        with open(src, "w") as f:
+            f.write(gen_testbench(seed, vcd))
+        paths[side] = (d, src, vcd, os.path.join(d, "out.fst"))
+
+    d, src, vcd, fst = paths["base"]
+    b_out, b_vcd, b_fst = run_one(args.baseline, src, vcd, fst, d, mode="vvp")
+    d, src, vcd, fst = paths["cand"]
+    c_out, c_vcd, c_fst = run_one(
+        args.candidate, src, vcd, fst, d,
+        mode=args.candidate_mode, candidate_cxx=args.candidate_cxx,
+    )
+    if b_out != c_out:
+        raise RuntimeError("stdout mismatch\n" + _first_line_diff(b_out, c_out))
+    _compare_trace("VCD", b_vcd, c_vcd)
+    if b_fst is not None:
+        _compare_trace("FST", b_fst, c_fst)
+    return "pass"
+
+
+def check_random(seed, tmpdir, args):
+    src = os.path.join(tmpdir, "tb.v")
+    with open(src, "w") as f:
+        f.write(gen_random(seed))
+    try:
+        b_out = run_sim(args.baseline, src, tmpdir, "sim_base")
+    except RuntimeError as exc:
+        # Upstream ivl can assert on a constant part-select base; there is then
+        # no reference output to compare against.
+        if "Assertion" in str(exc):
+            return "skip"
+        raise
+    c_out = run_sim(args.candidate, src, tmpdir, "sim_cand",
+                    args.candidate_mode, args.candidate_cxx)
+    if b_out != c_out:
+        raise RuntimeError("stdout mismatch\n" + _first_line_diff(b_out, c_out))
+    return "pass"
+
+
+def run_seed(mode, seed, args):
+    """Return (seed, status, detail, kept_dir)."""
+    tmpdir = tempfile.mkdtemp(prefix=f"ivl_fuzz_{mode}_{seed}_")
+    check = check_template if mode == "template" else check_random
+    try:
+        status = check(seed, tmpdir, args)
+    except Exception as exc:  # keep the reproducer for any failure
+        return seed, "fail", str(exc), tmpdir
+    shutil.rmtree(tmpdir, ignore_errors=True)
+    return seed, status, "", None
 
 
 def main():
@@ -408,55 +665,48 @@ def main():
         help="Candidate execution mode (default: vvp)",
     )
     ap.add_argument("--candidate-cxx", default=None, help="Optional C++ compiler override (-pCXX=...) for cpp mode")
-    ap.add_argument("--seeds", type=int, default=200, help="Number of random seeds to test")
-    ap.add_argument("--start-seed", type=int, default=1, help="First seed number")
-    args = ap.parse_args()
-
-    passed = 0
-    for seed in range(args.start_seed, args.start_seed + args.seeds):
-        with tempfile.TemporaryDirectory(prefix=f"ivl_fuzz_{seed}_") as tmpdir:
-            base_dir = os.path.join(tmpdir, "base")
-            cand_dir = os.path.join(tmpdir, "cand")
-            os.makedirs(base_dir)
-            os.makedirs(cand_dir)
-
-            base_vcd = os.path.join(base_dir, "out.vcd")
-            cand_vcd = os.path.join(cand_dir, "out.vcd")
-            base_fst = os.path.join(base_dir, "out.fst")
-            cand_fst = os.path.join(cand_dir, "out.fst")
-
-            base_src = os.path.join(base_dir, "tb.v")
-            cand_src = os.path.join(cand_dir, "tb.v")
-            with open(base_src, "w") as f:
-                f.write(gen_testbench(seed, base_vcd))
-            with open(cand_src, "w") as f:
-                f.write(gen_testbench(seed, cand_vcd))
-
-            b_out, b_vcd = run_one(args.baseline, base_src, base_vcd, base_fst, base_dir, mode="vvp")
-            c_out, c_vcd = run_one(
-                args.candidate, cand_src, cand_vcd, cand_fst, cand_dir,
-                mode=args.candidate_mode, candidate_cxx=args.candidate_cxx,
-            )
-
-            if b_out != c_out:
-                print(f"[FAIL] seed={seed}: stdout mismatch!", file=sys.stderr)
-                sys.exit(1)
-            if b_vcd != c_vcd:
-                print(
-                    f"[FAIL] seed={seed}: VCD trace mismatch (base={len(b_vcd)} vs cand={len(c_vcd)})!",
-                    file=sys.stderr,
-                )
-                for idx, (be, ce) in enumerate(zip(b_vcd, c_vcd)):
-                    if be != ce:
-                        print(f"  first diff at idx={idx}: base={be} vs cand={ce}", file=sys.stderr)
-                        break
-                sys.exit(1)
-            passed += 1
-
-    print(
-        f"[PASS] Differential equivalence fuzzer (candidate-mode={args.candidate_mode}): "
-        f"{passed}/{args.seeds} seeds matched (stdout + canonical VCD + FST)."
+    ap.add_argument(
+        "--mode",
+        choices=("template", "random", "both"),
+        default="both",
+        help="Testbench generator (default: both)",
     )
+    ap.add_argument("--seeds", type=int, default=200, help="Number of seeds per generator")
+    ap.add_argument("--start-seed", type=int, default=1, help="First seed number")
+    ap.add_argument("--jobs", type=int, default=1, help="Seeds run in parallel (default: 1)")
+    args = ap.parse_args()
+    args.baseline = os.path.abspath(args.baseline)
+    args.candidate = os.path.abspath(args.candidate)
+
+    have_fst2vcd = shutil.which("fst2vcd") is not None
+    modes = ("template", "random") if args.mode == "both" else (args.mode,)
+    seeds = range(args.start_seed, args.start_seed + args.seeds)
+    failed = False
+    for mode in modes:
+        counts = {"pass": 0, "fail": 0, "skip": 0}
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            for seed, status, detail, kept in pool.map(lambda s: run_seed(mode, s, args), seeds):
+                counts[status] += 1
+                if status == "fail":
+                    print(f"[FAIL] mode={mode} seed={seed}: {detail}\n  reproducer: {kept}",
+                          file=sys.stderr, flush=True)
+
+        if mode == "random":
+            compared = "stdout"
+        elif have_fst2vcd:
+            compared = "stdout + canonical VCD + FST"
+        else:
+            compared = "stdout + canonical VCD; FST content NOT compared (fst2vcd not found)"
+        ran = counts["pass"] + counts["fail"]
+        ok = counts["fail"] == 0 and counts["pass"] > 0
+        failed = failed or not ok
+        print(
+            f"[{'PASS' if ok else 'FAIL'}] mode={mode} candidate-mode={args.candidate_mode}: "
+            f"{counts['pass']}/{ran} seeds matched ({compared}); "
+            f"{counts['fail']} failed, {counts['skip']} skipped (baseline ivl assertion)."
+        )
+
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":
