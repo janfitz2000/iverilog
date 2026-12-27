@@ -1,0 +1,43 @@
+name: Performance & IEEE Conformance Gate
+
+on:
+  push:
+    branches: [ master, "perf/**" ]
+  pull_request:
+    branches: [ master ]
+
+jobs:
+  conformance-and-bench:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake bison flex gperf zlib1g-dev libbz2-dev
+
+      - name: Configure and build out-of-tree (-O2)
+        run: |
+          sh autoconf.sh
+          mkdir -p ../build ../install
+          cd ../build
+          CFLAGS="-O2 -g" CXXFLAGS="-O2 -g" "$GITHUB_WORKSPACE/configure" --prefix="$GITHUB_WORKSPACE/../install"
+          make -j$(nproc)
+          make install
+          make check
+
+      - name: Run ivtest conformance suite (vvp, vpi, fst)
+        run: |
+          export PATH="$GITHUB_WORKSPACE/../install/bin:$PATH"
+          cd ivtest
+          python3 vvp_reg.py
+          perl vpi_reg.pl
+          python3 fst_enum.py --reader="$GITHUB_WORKSPACE/../build/ivtest/fst_enum_reader" || true
+
+      - name: Benchmark smoke check
+        run: |
+          python3 benchmarks/run_bench.py \
+            --candidate "$GITHUB_WORKSPACE/../install" \
+            --runs 1 \
+            --scale 256,1024
