@@ -516,6 +516,160 @@ static std::string emit_delay_expr_u64(const DesignIR& ir, ivl_expr_t e, uint64_
            "; return _de.has_xz() ? 0ULL : (_de.to_u64() * " + std::to_string(scale) + "ULL); })()";
 }
 
+// Binary digits (MSB first) of a constant parameter as a Vec4 literal
+static std::string param_vec4_lit(ivl_expr_t ex, unsigned& width) {
+    std::string lsb_first;
+    if (ivl_expr_type(ex) == IVL_EX_STRING) {
+        std::string str = unescape_ivl_string(ivl_expr_string(ex));
+        width = ivl_expr_width(ex);
+        for (size_t i = str.size(); i > 0; --i) {
+            for (unsigned b = 0; b < 8; ++b) lsb_first += ((static_cast<unsigned char>(str[i - 1]) >> b) & 1) ? '1' : '0';
+        }
+        lsb_first.resize(width, '0');
+    } else {
+        width = ivl_expr_width(ex);
+        lsb_first.assign(ivl_expr_bits(ex), width);
+    }
+    return vec4_lit_from_bits(lsb_first.c_str(), width);
+}
+
+static uint8_t dump_scope_kind(ivl_scope_t sc) {
+    switch (ivl_scope_type(sc)) {
+        case IVL_SCT_TASK: return 1;
+        case IVL_SCT_FUNCTION: return 2;
+        case IVL_SCT_BEGIN: return 3;
+        case IVL_SCT_FORK: return 4;
+        case IVL_SCT_GENERATE: return 5;
+        case IVL_SCT_PACKAGE: return 6;
+        default: return 0;
+    }
+}
+
+static void dump_range(ivl_signal_t sig, unsigned width, bool& has_range, int& msb, int& lsb) {
+    unsigned dims = ivl_signal_packed_dimensions(sig);
+    has_range = dims > 0 || width > 1;
+    msb = dims == 1 ? ivl_signal_packed_msb(sig, 0) : int(width) - 1;
+    lsb = dims == 1 ? ivl_signal_packed_lsb(sig, 0) : 0;
+}
+
+static std::string sim_read(const DesignIR& ir, int32_t nex_id) {
+    std::string e = nex_read_expr(ir, nex_id);
+    if (nex_id >= 0 && e == "n" + std::to_string(nex_id)) return "s->" + e;
+    return e;
+}
+
+// Waveform metadata: one DumpItem per dumpable signal, named event and parameter.
+static void emit_wave_meta(CodeBuf& out, const DesignIR& ir) {
+    const char* head = "static void dump_%s_%zu(void* _s, ivl_rt::WaveDumper& _d, uint32_t _id) {";
+    size_t n = 0;
+    out.line("static void dump_event(void*, ivl_rt::WaveDumper& _d, uint32_t _id) { _d.emit_event(_id); }");
+    for (size_t i = 0; i < ir.dump_sigs.size(); ++i, ++n) {
+        const SignalInfo& s = ir.sigs[ir.dump_sigs[i]];
+        out.line(head, "v", n);
+        out.line("  [[maybe_unused]] Sim* s = static_cast<Sim*>(_s); _d.%s(_id, %s); }",
+                 s.is_real ? "emit_real" : "emit_vec4", sim_read(ir, s.nex_id).c_str());
+    }
+    n += ir.dump_events.size();
+    for (size_t i = 0; i < ir.dump_params.size(); ++i, ++n) {
+        ivl_expr_t ex = ivl_parameter_expr(ir.dump_params[i].second);
+        out.line(head, "v", n);
+        if (ivl_expr_type(ex) == IVL_EX_REALNUM) {
+            out.line("  _d.emit_real(_id, %s); }", format_real_lit(ivl_expr_dvalue(ex)).c_str());
+        } else {
+            unsigned w = 0;
+            std::string lit = param_vec4_lit(ex, w);
+            out.line("  _d.emit_vec4(_id, %s); }", lit.c_str());
+        }
+    }
+
+    for (int32_t sid : ir.dump_arrays) {
+        const SignalInfo& s = ir.sigs[sid];
+        const char* emit = s.is_real ? "emit_real" : "emit_vec4";
+        out.line(head, "a", size_t(sid));
+        out.line("  [[maybe_unused]] Sim* s = static_cast<Sim*>(_s); uint32_t _w = _d.items[_id].word;");
+        if (s.word_nex_ids.empty()) {
+            out.line("  _d.%s(_id, s->arr_%d[_w]); }", emit, sid);
+        } else {
+            out.line("  switch (_w) {");
+            for (size_t w = 0; w < s.word_nex_ids.size(); ++w) {
+                out.line("    case %zu: _d.%s(_id, %s); break;", w, emit, sim_read(ir, s.word_nex_ids[w]).c_str());
+            }
+            out.line("  } }");
+            std::string nexs;
+            for (int32_t wn : s.word_nex_ids) nexs += std::to_string(wn) + ",";
+            out.line("static constexpr int32_t dump_nex_%d[] = {%s};", sid, nexs.c_str());
+        }
+    }
+
+    out.line("static void postponed_dump_cb(void* _s, uint64_t _t) { static_cast<Sim*>(_s)->dumper.flush_rosync(_s, _t); }");
+    out.line("void init_wave_meta() {");
+    out.indent++;
+    out.line("dumper.time_precision = %d;", ir.time_precision);
+    out.line("dumper.scopes.reserve(%zu);", ir.scopes.size());
+    for (const auto& sc : ir.scopes) {
+        std::string def = "nullptr";
+        if (ivl_scope_type(sc.scope) == IVL_SCT_MODULE &&
+            std::strcmp(ivl_scope_tname(sc.scope), ivl_scope_basename(sc.scope)) != 0) {
+            def = "\"" + escape_c_string(ivl_scope_tname(sc.scope)) + "\"";
+        }
+        out.line("dumper.scopes.push_back({\"%s\", %d, %u, %s});",
+                 escape_c_string(ivl_scope_basename(sc.scope)).c_str(), sc.parent_id,
+                 dump_scope_kind(sc.scope), def.c_str());
+    }
+    out.line("dumper.items.reserve(%zu);", ir.dump_sigs.size() + ir.dump_events.size() + ir.dump_params.size());
+    n = 0;
+    for (size_t i = 0; i < ir.dump_sigs.size(); ++i, ++n) {
+        const SignalInfo& s = ir.sigs[ir.dump_sigs[i]];
+        bool is_int = s.is_reg && (ivl_signal_integer(s.sig) ||
+                                   (s.is_bool && s.is_signed && s.width == 32));
+        unsigned kind = s.is_real ? 3 : (is_int ? 2 : (s.is_reg ? 1 : 0));
+        unsigned group = (s.is_real || is_int) ? 4 : (s.is_reg ? 3 : 1);
+        bool has_range; int msb, lsb;
+        dump_range(s.sig, s.width, has_range, msb, lsb);
+        if (s.is_real) has_range = false;
+        out.line("dumper.items.push_back({\"%s\", %d, %u, %u, %u, %s, %d, %d, %d, dump_v_%zu});",
+                 escape_c_string(ivl_signal_basename(s.sig)).c_str(), s.scope_id, group, kind, s.width,
+                 has_range ? "true" : "false", msb, lsb, s.nex_id, n);
+    }
+    for (size_t i = 0; i < ir.dump_events.size(); ++i, ++n) {
+        const EventInfo& ev = ir.events[ir.dump_events[i]];
+        out.line("dumper.items.push_back({\"%s\", %d, 0, 4, 1, false, 0, 0, -1, dump_event});",
+                 escape_c_string(ivl_event_basename(ev.ev)).c_str(), ir.scope_id_of(ivl_event_scope(ev.ev)));
+    }
+    for (size_t i = 0; i < ir.dump_params.size(); ++i, ++n) {
+        ivl_parameter_t par = ir.dump_params[i].second;
+        ivl_expr_t ex = ivl_parameter_expr(par);
+        bool is_real = ivl_expr_type(ex) == IVL_EX_REALNUM;
+        unsigned w = is_real ? 1 : ivl_expr_width(ex);
+        out.line("dumper.items.push_back({\"%s\", %d, 2, %u, %u, false, 0, 0, -1, dump_v_%zu});",
+                 escape_c_string(ivl_parameter_basename(par)).c_str(), ir.dump_params[i].first,
+                 is_real ? 3U : 5U, w, n);
+    }
+    for (int32_t sid : ir.dump_arrays) {
+        const SignalInfo& s = ir.sigs[sid];
+        bool has_range; int msb, lsb;
+        dump_range(s.sig, s.width, has_range, msb, lsb);
+        if (s.is_real) has_range = false;
+        std::string nexs = s.word_nex_ids.empty() ? "nullptr" : "dump_nex_" + std::to_string(sid);
+        out.line("dumper.arrays.push_back({\"%s\", %d, %d, %u, %u, %s, %d, %d, %s, %s, %s, dump_a_%d});",
+                 escape_c_string(ivl_signal_basename(s.sig)).c_str(), s.scope_id,
+                 ivl_signal_array_base(s.sig), s.array_count, s.width, has_range ? "true" : "false",
+                 msb, lsb, s.is_real ? "true" : "false", s.is_reg ? "true" : "false", nexs.c_str(), sid);
+    }
+    out.line("dumper.var_flags.assign(dumper.items.size(), 0);");
+    if (!ir.dump_param_args.empty()) {
+        out.line("if (dumper.format != ivl_rt::DumpFormat::NONE) {");
+        for (const auto& pa : ir.dump_param_args) {
+            out.line("  std::printf(\"SORRY: %%s:%%u: $dumpvars cannot currently dump a parameter.\\n\", \"%s\", %uU);",
+                     escape_c_string(pa.first.c_str()).c_str(), pa.second);
+        }
+        out.line("}");
+    }
+    out.line("sched.postponed_hook = postponed_dump_cb;");
+    out.indent--;
+    out.line("}");
+}
+
 void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& opt) {
     // 1. Core runtime members
     out.line("ivl_rt::Scheduler sched;");
@@ -711,19 +865,9 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
     // 8. (All member functions inside struct Sim are mutually visible without forward declarations)
     out.raw("\n");
 
-    // 9. Build dump var mapping (assign var_idx to non-local signals if ir.has_dumpvars)
-    std::vector<int32_t> sig_to_dump_vid(ir.sigs.size(), -1);
-    std::vector<int32_t> dump_sigs;
-    if (ir.has_dumpvars) {
-        for (const auto& s : ir.sigs) {
-            if (s.is_local || s.is_array || s.is_auto || s.nex_id < 0) continue;
-            if (ir.scopes[s.scope_id].is_auto) continue;
-            ivl_scope_type_t st = ivl_scope_type(ir.scopes[s.scope_id].scope);
-            if (st == IVL_SCT_FUNCTION || st == IVL_SCT_TASK) continue;
-            sig_to_dump_vid[s.id] = int32_t(dump_sigs.size());
-            dump_sigs.push_back(s.id);
-        }
-    }
+    // 9. Dump items for signals (see DesignIR::dump_sigs)
+    static const std::vector<int32_t> no_sigs;
+    const std::vector<int32_t>& dump_sigs = ir.has_dumpvars ? ir.dump_sigs : no_sigs;
 
     // Map canonical nexus -> dump var_ids
     std::vector<std::vector<int32_t>> nex_dump_vids(ir.nexuses.size());
@@ -1401,60 +1545,8 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
     out.raw("\n");
 
     // 15. Emit waveform metadata registration & emit thunks
-    if (ir.has_dumpvars) {
-        for (size_t i = 0; i < dump_sigs.size(); ++i) {
-            const SignalInfo& s = ir.sigs[dump_sigs[i]];
-            if (s.is_real) {
-                out.line("static void dump_v_%zu(void* _s, ivl_rt::WaveDumper& _d, uint32_t _id) { _d.emit_real(_id, static_cast<Sim*>(_s)->n%d); }",
-                         i, s.nex_id);
-            } else {
-                out.line("static void dump_v_%zu(void* _s, ivl_rt::WaveDumper& _d, uint32_t _id) { _d.emit_vec4(_id, static_cast<Sim*>(_s)->%s); }",
-                         i, nex_read_expr(ir, s.nex_id).c_str());
-            }
-        }
-        out.line("static void postponed_dump_cb(void* _s, uint64_t _t) { static_cast<Sim*>(_s)->dumper.flush_rosync(_s, _t); }");
-        out.line("void init_wave_meta() {");
-        out.indent++;
-        out.line("dumper.time_precision = %d;", ir.time_precision);
-        out.line("dumper.scopes.reserve(%zu);", ir.scopes.size());
-        for (const auto& sc : ir.scopes) {
-            uint8_t sk = 0;
-            switch (ivl_scope_type(sc.scope)) {
-                case IVL_SCT_TASK: sk = 1; break;
-                case IVL_SCT_FUNCTION: sk = 2; break;
-                case IVL_SCT_BEGIN: sk = 3; break;
-                case IVL_SCT_FORK: sk = 4; break;
-                default: sk = 0; break;
-            }
-            out.line("dumper.scopes.push_back({\"%s\", %d, %u});",
-                     escape_c_string(ivl_scope_basename(sc.scope)).c_str(), sc.parent_id, sk);
-        }
-        out.line("dumper.vars.reserve(%zu);", dump_sigs.size());
-        std::unordered_map<int32_t, int32_t> nex_first_dump_vid;
-        for (size_t i = 0; i < dump_sigs.size(); ++i) {
-            const SignalInfo& s = ir.sigs[dump_sigs[i]];
-            uint8_t vk = s.is_real ? 3 : (ivl_signal_integer(s.sig) ? 2 : (s.is_reg ? 1 : 0));
-            int msb = (ivl_signal_packed_dimensions(s.sig) > 0) ? ivl_signal_packed_msb(s.sig, 0) : int(s.width) - 1;
-            int lsb = (ivl_signal_packed_dimensions(s.sig) > 0) ? ivl_signal_packed_lsb(s.sig, 0) : 0;
-            int32_t alias_of = -1;
-            if (s.nex_id >= 0) {
-                auto it = nex_first_dump_vid.find(s.nex_id);
-                if (it == nex_first_dump_vid.end()) {
-                    nex_first_dump_vid[s.nex_id] = int32_t(i);
-                } else {
-                    alias_of = it->second;
-                }
-            }
-            out.line("dumper.vars.push_back({\"%s\", %d, %u, %d, %d, %u, dump_v_%zu, %d});",
-                     escape_c_string(ivl_signal_basename(s.sig)).c_str(), s.scope_id, s.width, msb, lsb, vk, i, alias_of);
-        }
-        out.line("dumper.var_flags.assign(%zu, 0);", dump_sigs.size());
-        out.line("sched.postponed_hook = postponed_dump_cb;");
-        out.indent--;
-        out.line("}");
-    } else {
-        out.line("void init_wave_meta() {}");
-    }
+    if (ir.has_dumpvars) emit_wave_meta(out, ir);
+    else out.line("void init_wave_meta() {}");
     out.raw("\n");
 
     // 16. Emit dynamic force/cassign link runners

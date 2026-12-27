@@ -657,6 +657,8 @@ void WaveDumper::parse_args(int argc, char** argv) {
             format = DumpFormat::NONE;
         } else if (std::strncmp(a, "-dumpfile=", 10) == 0) {
             default_dump_path = a + 10;
+        } else if (std::strcmp(a, "-no-date") == 0) {
+            no_date = true;
         } else if (a[0] == '+') {
             plusargs.emplace_back(a + 1);
         }
@@ -669,50 +671,6 @@ bool WaveDumper::test_plusargs(const char* prefix) const {
         if (s.compare(0, len, prefix) == 0) return true;
     }
     return false;
-}
-
-void WaveDumper::set_dumpfile(const char* path) {
-    if (!initialized && file_path.empty()) file_path = path;
-}
-
-void WaveDumper::register_dumpvars(int level, int32_t root_scope) {
-    if (format == DumpFormat::NONE) return;
-    if (var_flags.size() < vars.size()) var_flags.resize(vars.size(), 0);
-
-    // Compute depth of each scope relative to root_scope (-1 means all scopes)
-    std::vector<int> depth(scopes.size(), -1);
-    if (root_scope < 0) {
-        for (size_t i = 0; i < scopes.size(); ++i) {
-            int d = 1;
-            int32_t p = scopes[i].parent;
-            while (p >= 0) { d++; p = scopes[p].parent; }
-            depth[i] = d;
-        }
-    } else if (size_t(root_scope) < scopes.size()) {
-        depth[root_scope] = 1;
-        bool changed = true;
-        while (changed) {
-            changed = false;
-            for (size_t i = 0; i < scopes.size(); ++i) {
-                if (depth[i] < 0 && scopes[i].parent >= 0 && depth[scopes[i].parent] > 0) {
-                    depth[i] = depth[scopes[i].parent] + 1;
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    for (size_t i = 0; i < vars.size(); ++i) {
-        int32_t sc = vars[i].scope_idx;
-        if (sc < 0 || size_t(sc) >= scopes.size()) continue;
-        int d = depth[sc];
-        if (d > 0 && (level == 0 || d <= level)) {
-            if (var_flags[i] == 0) var_flags[i] = 1;
-        }
-    }
-
-    initialized = true;
-    dumpvars_pending = true;
 }
 
 void WaveDumper::vcd_flush_buf() {
@@ -749,7 +707,8 @@ static const char* vcd_scope_kind_str(uint8_t k) {
     switch (k) {
         case 1: return "task";
         case 2: return "function";
-        case 3: return "begin";
+        case 3:
+        case 5: return "begin";
         case 4: return "fork";
         default: return "module";
     }
@@ -761,50 +720,9 @@ static const char* vcd_var_kind_str(uint8_t k) {
         case 2: return "integer";
         case 3: return "real";
         case 4: return "event";
+        case 5: return "parameter";
         default: return "wire";
     }
-}
-
-static bool scope_has_dumped_vars(const std::vector<DumpScopeMeta>& scopes,
-                                  const std::vector<DumpVarMeta>& vars,
-                                  const std::vector<uint8_t>& var_flags,
-                                  int32_t sidx) {
-    for (size_t i = 0; i < vars.size(); ++i) {
-        if (vars[i].scope_idx == sidx && var_flags[i] != 0) return true;
-    }
-    for (size_t c = 0; c < scopes.size(); ++c) {
-        if (scopes[c].parent == sidx && scope_has_dumped_vars(scopes, vars, var_flags, int32_t(c))) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void WaveDumper::emit_scope_tree_vcd(int32_t sidx) {
-    if (!scope_has_dumped_vars(scopes, vars, var_in_header, sidx)) return;
-    char line[512];
-    int n = std::snprintf(line, sizeof(line), "$scope %s %s $end\n",
-                          vcd_scope_kind_str(scopes[sidx].kind), scopes[sidx].name);
-    vcd_write(line, size_t(n));
-
-    for (size_t i = 0; i < vars.size(); ++i) {
-        if (vars[i].scope_idx != sidx || var_in_header[i] == 0) continue;
-        if (vars[i].width > 1) {
-            n = std::snprintf(line, sizeof(line), "$var %s %u %s %s [%d:%d] $end\n",
-                              vcd_var_kind_str(vars[i].kind), vars[i].width,
-                              vcd_ids[i].c_str(), vars[i].name, vars[i].msb, vars[i].lsb);
-        } else {
-            n = std::snprintf(line, sizeof(line), "$var %s %u %s %s $end\n",
-                              vcd_var_kind_str(vars[i].kind), vars[i].width,
-                              vcd_ids[i].c_str(), vars[i].name);
-        }
-        vcd_write(line, size_t(n));
-    }
-
-    for (size_t c = 0; c < scopes.size(); ++c) {
-        if (scopes[c].parent == sidx) emit_scope_tree_vcd(int32_t(c));
-    }
-    vcd_puts("$upscope $end\n");
 }
 
 #ifdef IVL_RT_HAVE_FST
@@ -814,6 +732,8 @@ static enum fstScopeType fst_scope_kind(uint8_t k) {
         case 2: return FST_ST_VCD_FUNCTION;
         case 3: return FST_ST_VCD_BEGIN;
         case 4: return FST_ST_VCD_FORK;
+        case 5: return FST_ST_VCD_GENERATE;
+        case 6: return FST_ST_VCD_PACKAGE;
         default: return FST_ST_VCD_MODULE;
     }
 }
@@ -824,149 +744,84 @@ static enum fstVarType fst_var_kind(uint8_t k) {
         case 2: return FST_VT_VCD_INTEGER;
         case 3: return FST_VT_VCD_REAL;
         case 4: return FST_VT_VCD_EVENT;
+        case 5: return FST_VT_VCD_PARAMETER;
         default: return FST_VT_VCD_WIRE;
     }
 }
-
-void WaveDumper::emit_scope_tree_fst(int32_t sidx, std::vector<uint32_t>& group_fst_handle) {
-    if (!scope_has_dumped_vars(scopes, vars, var_in_header, sidx)) return;
-    fstWriterSetScope(fst_ctx, fst_scope_kind(scopes[sidx].kind), scopes[sidx].name, nullptr);
-    for (size_t i = 0; i < vars.size(); ++i) {
-        if (vars[i].scope_idx != sidx || var_in_header[i] == 0) continue;
-        char namebuf[512];
-        const char* vname = vars[i].name;
-        if (vars[i].width > 1) {
-            std::snprintf(namebuf, sizeof(namebuf), "%s [%d:%d]",
-                          vars[i].name, vars[i].msb, vars[i].lsb);
-            vname = namebuf;
-        }
-        size_t g = (vars[i].alias_of >= 0 && size_t(vars[i].alias_of) < vars.size())
-                       ? size_t(vars[i].alias_of) : i;
-        uint32_t alias_h = group_fst_handle[g];
-        uint32_t h = fstWriterCreateVar(fst_ctx, fst_var_kind(vars[i].kind),
-                                        FST_VD_IMPLICIT, vars[i].width, vname, alias_h);
-        fst_handles[i] = h;
-        if (alias_h == 0) {
-            group_fst_handle[g] = h;
-            var_flags[i] = 1;
-        } else {
-            var_flags[i] = 0;
-        }
-    }
-    for (size_t c = 0; c < scopes.size(); ++c) {
-        if (scopes[c].parent == sidx) emit_scope_tree_fst(int32_t(c), group_fst_handle);
-    }
-    fstWriterSetUpscope(fst_ctx);
-}
 #endif
 
-static constexpr std::array<uint64_t, 256> make_byte_to_ascii_msb() noexcept {
-    std::array<uint64_t, 256> tbl{};
-    for (uint32_t v = 0; v < 256; ++v) {
-        uint64_t packed = 0;
-        for (uint32_t k = 0; k < 8; ++k) {
-            uint64_t ch = ((v >> (7U - k)) & 1U) ? uint64_t('1') : uint64_t('0');
-            packed |= (ch << (k * 8U));
-        }
-        tbl[v] = packed;
-    }
-    return tbl;
+static const char* dump_title(DumpFormat f) {
+    return f == DumpFormat::VCD ? "VCD" : "FST";
 }
 
-static constexpr auto k_byte_to_ascii_msb = make_byte_to_ascii_msb();
+// Same rule as upstream attach_suffix_to_filename()
+static std::string attach_suffix(std::string path, DumpFormat f) {
+    if (path.find('.') == std::string::npos) path += (f == DumpFormat::VCD) ? ".vcd" : ".fst";
+    return path;
+}
 
-void WaveDumper::open_and_write_header(void* sim, uint64_t now) {
-    if (header_emitted || format == DumpFormat::NONE) return;
-    header_emitted = true;
-    dumpvars_pending = false;
-    var_in_header = var_flags;
-    fst_bytes_since_flush = 0;
+static std::string escaped_name(const char* name) {
+    bool esc = !(std::isalpha(static_cast<unsigned char>(*name)) || *name == '_');
+    for (const char* p = name; *p && !esc; ++p)
+        esc = !(std::isalnum(static_cast<unsigned char>(*p)) || *p == '_' || *p == '$');
+    return esc ? std::string("\\") + name : std::string(name);
+}
 
-    if (file_path.empty()) {
-        const char* ext = (format == DumpFormat::VCD) ? ".vcd" : ".fst";
-        if (!default_dump_path.empty()) {
-            size_t slash = default_dump_path.find_last_of('/');
-            size_t dot = default_dump_path.find('.', (slash == std::string::npos) ? 0 : slash + 1);
-            if (dot == std::string::npos) {
-                file_path = default_dump_path + ext;
-            } else {
-                file_path = default_dump_path;
-            }
-        } else {
-            file_path = std::string("dump") + ext;
-        }
+void WaveDumper::set_dumpfile(const char* path, const char* file, unsigned line) {
+    if (format == DumpFormat::NONE) return;
+    if (status != 0) {
+        char msg[64];
+        std::snprintf(msg, sizeof(msg), "%s warning: %s:%u:", dump_title(format), file, line);
+        std::printf("%s $dumpfile called after $dumpvars started,\n", msg);
+        std::printf("%*s using existing file (%s).\n", int(std::strlen(msg)), " ", file_path.c_str());
+        return;
     }
+    std::string next = attach_suffix(path, format);
+    if (!file_path.empty()) {
+        std::printf("%s warning: %s:%u: Overriding dump file %s with %s.\n",
+                    dump_title(format), file, line, file_path.c_str(), next.c_str());
+    }
+    file_path = next;
+}
+
+void WaveDumper::open_file() {
+    if (file_path.empty()) file_path = attach_suffix(default_dump_path, format);
 
     static const char* units_names[] = {"s", "ms", "us", "ns", "ps", "fs"};
     int prec = time_precision;
     unsigned scale = 1, udx = 0;
     while (prec < 0 && udx < 5) { udx++; prec += 3; }
     while (prec > 0) { scale *= 10; prec--; }
+    std::time_t wt = std::time(nullptr);
 
     if (format == DumpFormat::VCD) {
         vcd_fp = std::fopen(file_path.c_str(), "wb");
         if (!vcd_fp) {
-            std::fprintf(stderr, "VCD Error: Unable to open %s for output.\n", file_path.c_str());
             return;
         }
         vcd_buf.resize(1024 * 1024);
         vcd_pos = 0;
         std::printf("VCD info: dumpfile %s opened for output.\n", file_path.c_str());
-
-        vcd_ids.resize(vars.size());
-        std::vector<int32_t> group_primary(vars.size(), -1);
-        uint32_t id_seq = 0;
-        for (size_t i = 0; i < vars.size(); ++i) {
-            if (var_in_header[i] == 0) continue;
-            size_t g = (vars[i].alias_of >= 0 && size_t(vars[i].alias_of) < vars.size())
-                           ? size_t(vars[i].alias_of) : i;
-            if (group_primary[g] < 0) {
-                group_primary[g] = int32_t(i);
-                vcd_ids[i] = make_vcd_id(id_seq++);
-                var_flags[i] = 1;
-            } else {
-                vcd_ids[i] = vcd_ids[size_t(group_primary[g])];
-                var_flags[i] = 0;
-            }
-        }
-
-        std::time_t wt = std::time(nullptr);
-        char hdr[512];
-        int n = std::snprintf(hdr, sizeof(hdr),
-                              "$date\n\t%s$end\n$version\n\tIcarus Verilog\n$end\n"
-                              "$timescale\n\t%u%s\n$end\n",
-                              std::asctime(std::localtime(&wt)), scale, units_names[udx]);
-        vcd_write(hdr, size_t(n));
-
-        for (size_t s = 0; s < scopes.size(); ++s) {
-            if (scopes[s].parent < 0) emit_scope_tree_vcd(int32_t(s));
-        }
-        vcd_puts("$enddefinitions $end\n");
-        if (!dump_off) {
-            n = std::snprintf(hdr, sizeof(hdr), "#%llu\n$dumpvars\n",
-                              static_cast<unsigned long long>(now));
-            vcd_write(hdr, size_t(n));
-            for (size_t i = 0; i < vars.size(); ++i) {
-                if (var_flags[i] != 0) {
-                    var_flags[i] = 1;
-                    vars[i].emit_fn(sim, *this, uint32_t(i));
-                }
-            }
+        if (!no_date) {
+            vcd_puts("$date\n\t");
+            vcd_puts(std::asctime(std::localtime(&wt)));
             vcd_puts("$end\n");
         }
-        dirty_list.clear();
-        last_time = now;
+        char hdr[128];
+        int n = std::snprintf(hdr, sizeof(hdr),
+                              "$version\n\tIcarus Verilog\n$end\n$timescale\n\t%u%s\n$end\n",
+                              scale, units_names[udx]);
+        vcd_write(hdr, size_t(n));
+        opened = true;
     }
 #ifdef IVL_RT_HAVE_FST
-    else if (format == DumpFormat::FST_LZ4 || format == DumpFormat::FST_ZLIB) {
+    else {
         fst_ctx = fstWriterCreate(file_path.c_str(), 1);
         if (!fst_ctx) {
-            std::fprintf(stderr, "FST Error: Unable to open %s for output.\n", file_path.c_str());
             return;
         }
         std::printf("FST info: dumpfile %s opened for output.\n", file_path.c_str());
-        std::time_t wt = std::time(nullptr);
-        fstWriterSetDate(fst_ctx, std::asctime(std::localtime(&wt)));
+        fstWriterSetDate(fst_ctx, no_date ? "" : std::asctime(std::localtime(&wt)));
         fstWriterSetVersion(fst_ctx, "Icarus Verilog");
         char ts[64];
         std::snprintf(ts, sizeof(ts), "\t%u%s\n", scale, units_names[udx]);
@@ -986,68 +841,367 @@ void WaveDumper::open_and_write_header(void* sim, uint64_t now) {
             fstWriterSetParallelMode(fst_ctx, 1);
 #endif
         }
-        fst_handles.assign(vars.size(), 0);
-        std::vector<uint32_t> group_fst_handle(vars.size(), 0);
-        for (size_t s = 0; s < scopes.size(); ++s) {
-            if (scopes[s].parent < 0) emit_scope_tree_fst(int32_t(s), group_fst_handle);
-        }
-        fstWriterEmitTimeChange(fst_ctx, now);
-        if (!dump_off) {
-            for (size_t i = 0; i < vars.size(); ++i) {
-                if (var_flags[i] != 0) {
-                    var_flags[i] = 1;
-                    vars[i].emit_fn(sim, *this, uint32_t(i));
-                }
-            }
-        }
-        dirty_list.clear();
-        last_time = now;
+        if (dump_limit > 0) fstWriterSetDumpSizeLimit(fst_ctx, uint64_t(dump_limit));
+        opened = true;
     }
 #endif
 }
 
-void WaveDumper::flush_rosync(void* sim, uint64_t now) {
-    if (!initialized || format == DumpFormat::NONE) return;
-    if (dumpvars_pending && !header_emitted) {
-        open_and_write_header(sim, now);
+void WaveDumper::grow_item_state() {
+    var_flags.resize(items.size(), 0);
+    vcd_ids.resize(items.size());
+    fst_handles.resize(items.size(), 0);
+    polled_last.resize(items.size());
+    scope_seen.resize(scopes.size(), 0);
+}
+
+bool WaveDumper::begin_dumpvars(uint64_t now, const char* file, unsigned line) {
+    if (format == DumpFormat::NONE) return false;
+    if (!opened) open_file();
+    if (!opened) {
+        std::printf("%s Error: %s:%u: Unable to open %s for output.\n",
+                    dump_title(format), file, line, file_path.c_str());
+        open_failed = true;
+        return false;
+    }
+    if (status == 2) {
+        std::printf("%s warning: $dumpvars ignored, previously called at simtime %llu\n",
+                    dump_title(format), static_cast<unsigned long long>(dumpvars_time));
+        return false;
+    }
+    status = 1;
+    dumpvars_time = now;
+    grow_item_state();
+    return true;
+}
+
+std::string WaveDumper::full_name(int32_t sidx) const {
+    const DumpScopeMeta& s = scopes[sidx];
+    if (s.kind == 6) return std::string(s.name) + "::";
+    if (s.parent < 0) return s.name;
+    std::string p = full_name(s.parent);
+    if (scopes[s.parent].kind != 6) p += '.';
+    return p + s.name;
+}
+
+void WaveDumper::set_scope(int32_t sidx) {
+    const DumpScopeMeta& s = scopes[sidx];
+    if (vcd_fp) {
+        vcd_puts("$scope ");
+        vcd_puts(vcd_scope_kind_str(s.kind));
+        vcd_putc(' ');
+        vcd_puts(s.name);
+        vcd_puts(" $end\n");
+    }
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) {
+        fstWriterSetScope(fst_ctx, fst_scope_kind(s.kind), s.name, s.defname);
+    }
+#endif
+}
+
+void WaveDumper::up_scope() {
+    if (vcd_fp) vcd_puts("$upscope $end\n");
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) fstWriterSetUpscope(fst_ctx);
+#endif
+}
+
+// Open sidx and all its ancestors; return the number of scopes opened.
+int WaveDumper::draw_scope(int32_t sidx) {
+    if (sidx < 0) return 0;
+    int depth = 1 + draw_scope(scopes[sidx].parent);
+    set_scope(sidx);
+    return depth;
+}
+
+void WaveDumper::declare(uint32_t i) {
+    const DumpItem& v = items[i];
+    bool is_word = v.group == 5;
+    bool is_param = v.kind == 5 || (v.group == 2 && v.kind == 3);
+    int32_t owner = -1;
+    if (v.nex >= 0) {
+        if (size_t(v.nex) >= nex_owner.size()) nex_owner.resize(size_t(v.nex) + 1, -1);
+        owner = nex_owner[v.nex];
+        if (owner < 0) nex_owner[v.nex] = int32_t(i);
+    }
+    std::string name = escaped_name(v.name);
+    if (vcd_fp) {
+        vcd_ids[i] = (owner >= 0) ? vcd_ids[owner] : make_vcd_id(id_seq++);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "$var %s %u ", vcd_var_kind_str(v.kind),
+                      v.kind == 3 ? 1U : v.width);
+        vcd_puts(buf);
+        vcd_puts(vcd_ids[i].c_str());
+        vcd_putc(' ');
+        vcd_write(name.data(), name.size());
+        if (v.has_range) {
+            std::snprintf(buf, sizeof(buf), " [%d:%d]", v.msb, v.lsb);
+            vcd_puts(buf);
+        }
+        vcd_puts(" $end\n");
+    }
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) {
+        if (v.has_range) name += " [" + std::to_string(v.msb) + ":" + std::to_string(v.lsb) + "]";
+        uint32_t alias = (owner >= 0) ? fst_handles[owner] : 0;
+        uint32_t h = fstWriterCreateVar(fst_ctx, fst_var_kind(v.kind), FST_VD_IMPLICIT,
+                                        v.kind == 3 ? 8U : v.width, name.c_str(), alias);
+        fst_handles[i] = (owner >= 0) ? alias : h;
+    }
+#endif
+    if (owner >= 0) return;
+    if (is_param) consts.push_back(i);
+    else {
+        tracked.push_back(i);
+        if (is_word) polled.push_back(i);
+    }
+}
+
+void WaveDumper::scan_scope(uint32_t depth, int32_t sidx) {
+    if (depth == 0) return;
+    bool nskip = scope_seen[sidx] != 0;
+    if (nskip) {
+        std::printf("%s warning: ignoring signals in previously scanned scope %s.\n",
+                    dump_title(format), full_name(sidx).c_str());
+    }
+    scope_seen[sidx] = 1;
+    set_scope(sidx);
+    for (uint8_t group = 0; group < 5 && !nskip; ++group) {
+        for (size_t i = 0; i < items.size(); ++i) {
+            const DumpItem& v = items[i];
+            if (v.scope_idx == sidx && v.group == group && !is_listed(uint32_t(i))) declare(uint32_t(i));
+        }
+    }
+    static constexpr uint8_t kOrder[] = {2, 5, 0, 3, 4, 1};
+    for (uint8_t kind : kOrder) {
+        for (size_t c = 0; c < scopes.size(); ++c) {
+            if (scopes[c].parent == sidx && scopes[c].kind == kind)
+                scan_scope(depth - 1, int32_t(c));
+        }
+    }
+    up_scope();
+}
+
+static uint32_t dump_depth(int level) {
+    return level == 0 ? 10000U : uint32_t(level);
+}
+
+void WaveDumper::dump_scope(int level, int32_t sidx) {
+    if (sidx < 0) return;
+    if (scopes[sidx].kind == 6 && format == DumpFormat::VCD) {
+        for (const DumpItem& v : items) {
+            if (v.scope_idx == sidx) {
+                std::printf("VCD warning: $dumpvars: Package (%s) is not dumpable with VCD.\n",
+                            full_name(sidx).c_str());
+                break;
+            }
+        }
         return;
     }
-    if (!header_emitted || dump_off || dirty_list.empty()) {
+    int dep = draw_scope(scopes[sidx].parent);
+    scan_scope(dump_depth(level), sidx);
+    while (dep--) up_scope();
+}
+
+void WaveDumper::dump_all_roots(int level) {
+    for (size_t s = 0; s < scopes.size(); ++s) {
+        if (scopes[s].parent < 0) dump_scope(level, int32_t(s));
+    }
+}
+
+bool WaveDumper::is_listed(uint32_t item) const {
+    return !listed.empty() && listed.count({items[item].scope_idx, items[item].name}) > 0;
+}
+
+bool WaveDumper::listed_item_ok(uint32_t item, int32_t check_scope) {
+    if ((check_scope >= 0 && scope_seen[check_scope]) || is_listed(item)) {
+        std::string n = full_name(items[item].scope_idx) + "." + items[item].name;
+        std::printf("%s warning: skipping signal %s, it was previously included.\n",
+                    dump_title(format), n.c_str());
+        return false;
+    }
+    return true;
+}
+
+void WaveDumper::dump_item(int level, uint32_t item) {
+    (void)level;
+    if (!listed_item_ok(item, items[item].scope_idx)) return;
+    int dep = draw_scope(items[item].scope_idx);
+    declare(item);
+    while (dep--) up_scope();
+    listed.insert({items[item].scope_idx, items[item].name});
+}
+
+void WaveDumper::dump_word(int level, uint32_t array, uint64_t word) {
+    (void)level;
+    const DumpArray& a = arrays[array];
+    if (word >= a.count) return;
+    uint32_t item = 0;
+    for (size_t k = 0; k < word_items.size(); ++k) {
+        if (word_arrays[k] == array && items[word_items[k]].word == word) item = word_items[k] + 1;
+    }
+    if (item == 0) {
+        word_names.push_back(std::string(a.name) + "[" + std::to_string(int64_t(word) + a.base) + "]");
+        item = uint32_t(items.size());
+        items.push_back({"", a.scope_idx, 5, uint8_t(a.is_real ? 3 : (a.is_var ? 1 : 0)), a.width,
+                         a.has_range, a.msb, a.lsb, a.word_nex ? a.word_nex[word] : -1,
+                         a.emit_fn, uint32_t(word)});
+        word_items.push_back(item);
+        word_arrays.push_back(array);
+        // word_names may have reallocated: refresh every word's name pointer
+        for (size_t k = 0; k < word_items.size(); ++k) items[word_items[k]].name = word_names[k].c_str();
+        grow_item_state();
+    } else {
+        item -= 1;
+    }
+    if (!listed_item_ok(item, -1)) return;
+    if (a.is_var) {
+        std::printf("%s warning: array word %s.%s will conflict with an escaped identifier.\n",
+                    dump_title(format), full_name(a.scope_idx).c_str(), items[item].name);
+    }
+    int dep = draw_scope(a.scope_idx);
+    declare(item);
+    while (dep--) up_scope();
+    listed.insert({items[item].scope_idx, items[item].name});
+}
+
+void WaveDumper::set_dumplimit(int64_t limit) {
+    if (format == DumpFormat::NONE) return;
+    dump_limit = limit;
+#ifdef IVL_RT_HAVE_FST
+    if (fst_ctx && limit > 0) fstWriterSetDumpSizeLimit(fst_ctx, uint64_t(limit));
+#endif
+}
+
+bool WaveDumper::limit_reached() {
+    if (dump_full) return true;
+    if (vcd_fp) dump_full = std::ftell(vcd_fp) + long(vcd_pos) > dump_limit;
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) dump_full = fstWriterGetDumpSizeLimitReached(fst_ctx) != 0;
+#endif
+    if (dump_full) {
+        std::printf("WARNING: Dump file limit (%lld bytes) exceeded.\n",
+                    static_cast<long long>(dump_limit));
+        if (vcd_fp) {
+            char buf[96];
+            int n = std::snprintf(buf, sizeof(buf), "$comment Dump file limit (%lld bytes) exceeded. $end\n",
+                                  static_cast<long long>(dump_limit));
+            vcd_write(buf, size_t(n));
+        }
+    }
+    return dump_full;
+}
+
+static constexpr std::array<uint64_t, 256> make_byte_to_ascii_msb() noexcept {
+    std::array<uint64_t, 256> tbl{};
+    for (uint32_t v = 0; v < 256; ++v) {
+        uint64_t packed = 0;
+        for (uint32_t k = 0; k < 8; ++k) {
+            uint64_t ch = ((v >> (7U - k)) & 1U) ? uint64_t('1') : uint64_t('0');
+            packed |= (ch << (k * 8U));
+        }
+        tbl[v] = packed;
+    }
+    return tbl;
+}
+
+static constexpr auto k_byte_to_ascii_msb = make_byte_to_ascii_msb();
+
+void WaveDumper::vcd_time(uint64_t t) {
+    char tbuf[32];
+    char* end = tbuf + sizeof(tbuf);
+    char* q = end;
+    *--q = '\n';
+    do {
+        *--q = char('0' + (t % 10ULL));
+        t /= 10ULL;
+    } while (t != 0);
+    *--q = '#';
+    vcd_write(q, size_t(end - q));
+}
+
+// Write the time record for cur_time if it has not been written yet.
+void WaveDumper::stamp() {
+    if (cur_time == last_time) return;
+    last_time = cur_time;
+    if (vcd_fp) vcd_time(cur_time);
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) {
+        if (format == DumpFormat::FST_LZ4 && fst_bytes_since_flush >= (4U << 20)) {
+            fstWriterFlushContext(fst_ctx);
+            fst_bytes_since_flush = 0;
+        }
+        fstWriterEmitTimeChange(fst_ctx, cur_time);
+    }
+#endif
+}
+
+void WaveDumper::emit_item(void* sim, uint32_t i) {
+    items[i].emit_fn(sim, *this, i);
+}
+
+// Emit every tracked value (checkpoint); upstream walks newest first.
+void WaveDumper::emit_tracked(void* sim) {
+    for (size_t k = tracked.size(); k > 0; --k) {
+        uint32_t i = tracked[k - 1];
+        var_flags[i] = 1;
+        polled_last[i].clear();
+        emit_item(sim, i);
+    }
+}
+
+// Array words are compared with the last value written instead of being marked.
+bool WaveDumper::poll_changed(uint32_t i, const char* text) {
+    if (items[i].group != 5) return true;
+    if (polled_last[i] == text) return false;
+    polled_last[i] = text;
+    stamp();
+    return true;
+}
+
+void WaveDumper::flush_rosync(void* sim, uint64_t now) {
+    if (status == 0 || format == DumpFormat::NONE) return;
+    cur_time = now;
+    if (status == 1) {
+        status = 2;
+        dumpvars_time = now;
+        last_time = now;
+        if (vcd_fp) vcd_puts("$enddefinitions $end\n");
+        for (uint32_t i : tracked) var_flags[i] = 1;
+        if (!dump_off) {
+            if (vcd_fp) {
+                vcd_puts("$comment Show the parameter values. $end\n$dumpall\n");
+                for (size_t k = consts.size(); k > 0; --k) emit_item(sim, consts[k - 1]);
+                vcd_puts("$end\n");
+                vcd_time(now);
+                vcd_puts("$dumpvars\n");
+                emit_tracked(sim);
+                vcd_puts("$end\n");
+            }
+#ifdef IVL_RT_HAVE_FST
+            else if (fst_ctx) {
+                fstWriterEmitTimeChange(fst_ctx, now);
+                for (size_t k = consts.size(); k > 0; --k) emit_item(sim, consts[k - 1]);
+                emit_tracked(sim);
+            }
+#endif
+        }
         dirty_list.clear();
         return;
     }
 
-    if (now != last_time) {
-        if (format == DumpFormat::VCD && vcd_fp) {
-            char tbuf[32];
-            char* end = tbuf + sizeof(tbuf);
-            char* q = end;
-            *--q = '\n';
-            uint64_t tv = now;
-            do {
-                *--q = char('0' + (tv % 10ULL));
-                tv /= 10ULL;
-            } while (tv != 0);
-            *--q = '#';
-            vcd_write(q, size_t(end - q));
+    if (!dirty_list.empty()) {
+        stamp();
+        for (uint32_t i : dirty_list) {
+            var_flags[i] = 1;
+            emit_item(sim, i);
         }
-#ifdef IVL_RT_HAVE_FST
-        else if (fst_ctx) {
-            if (format == DumpFormat::FST_LZ4 && fst_bytes_since_flush >= (4U << 20)) {
-                fstWriterFlushContext(fst_ctx);
-                fst_bytes_since_flush = 0;
-            }
-            fstWriterEmitTimeChange(fst_ctx, now);
-        }
-#endif
-        last_time = now;
+        dirty_list.clear();
     }
-
-    for (uint32_t vid : dirty_list) {
-        var_flags[vid] = 1;
-        vars[vid].emit_fn(sim, *this, vid);
+    if (!polled.empty() && !dump_off && !dump_full && !(dump_limit > 0 && limit_reached())) {
+        for (uint32_t i : polled) emit_item(sim, i);
     }
-    dirty_list.clear();
 }
 
 void WaveDumper::emit_vec4_words(uint32_t vid, uint32_t width, const uint64_t* a, const uint64_t* b) {
@@ -1091,6 +1245,7 @@ void WaveDumper::emit_vec4_words(uint32_t vid, uint32_t width, const uint64_t* a
         }
     }
     p[width] = '\0';
+    if (!poll_changed(vid, p)) return;
 
     if (format == DumpFormat::VCD && vcd_fp) {
         const std::string& id = vcd_ids[vid];
@@ -1147,10 +1302,13 @@ void WaveDumper::emit_vec4_words(uint32_t vid, uint32_t width, const uint64_t* a
 }
 
 void WaveDumper::emit_real(uint32_t vid, double val) {
-    if (format == DumpFormat::VCD && vcd_fp) {
-        char buf[64];
-        int n = std::snprintf(buf, sizeof(buf), "r%.16g %s\n", val, vcd_ids[vid].c_str());
+    char buf[64];
+    int n = std::snprintf(buf, sizeof(buf), "r%.16g ", val);
+    if (!poll_changed(vid, buf)) return;
+    if (vcd_fp) {
         vcd_write(buf, size_t(n));
+        vcd_puts(vcd_ids[vid].c_str());
+        vcd_putc('\n');
     }
 #ifdef IVL_RT_HAVE_FST
     else if (fst_ctx) {
@@ -1160,130 +1318,106 @@ void WaveDumper::emit_real(uint32_t vid, double val) {
 #endif
 }
 
+void WaveDumper::emit_event(uint32_t vid) {
+    if (vcd_fp) {
+        vcd_putc('1');
+        vcd_puts(vcd_ids[vid].c_str());
+        vcd_putc('\n');
+    }
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) {
+        fstWriterEmitValueChange(fst_ctx, fst_handles[vid], "1");
+        fst_bytes_since_flush += 13;
+    }
+#endif
+}
+
 void WaveDumper::set_dumpoff(void* sim, uint64_t now) {
     (void)sim;
-    if (dump_off) return;
+    if (format == DumpFormat::NONE || dump_off) return;
     dump_off = true;
-    if (!header_emitted) return;
-    if (format == DumpFormat::VCD && vcd_fp) {
-        if (now != last_time) {
-            char tbuf[32];
-            int n = std::snprintf(tbuf, sizeof(tbuf), "#%llu\n", static_cast<unsigned long long>(now));
-            vcd_write(tbuf, size_t(n));
-            last_time = now;
-        }
+    if (status != 2) return;
+    cur_time = now;
+    stamp();
+    if (vcd_fp) {
         vcd_puts("$dumpoff\n");
-        for (size_t i = 0; i < vars.size(); ++i) {
-            if (var_flags[i] == 0) continue;
-            if (vars[i].kind == 3) {
-                vcd_puts("rNaN ");
-                vcd_puts(vcd_ids[i].c_str());
-                vcd_putc('\n');
-            } else if (vars[i].width == 1) {
-                vcd_putc('x');
-                vcd_puts(vcd_ids[i].c_str());
-                vcd_putc('\n');
-            } else {
-                vcd_puts("bx ");
-                vcd_puts(vcd_ids[i].c_str());
-                vcd_putc('\n');
-            }
+        for (size_t k = tracked.size(); k > 0; --k) {
+            uint32_t i = tracked[k - 1];
+            if (items[i].kind == 4) continue;
+            if (items[i].kind == 3) vcd_puts("rNaN ");
+            else if (items[i].width == 1) vcd_putc('x');
+            else vcd_puts("bx ");
+            vcd_puts(vcd_ids[i].c_str());
+            vcd_putc('\n');
         }
         vcd_puts("$end\n");
     }
 #ifdef IVL_RT_HAVE_FST
     else if (fst_ctx) {
-        fstWriterEmitTimeChange(fst_ctx, now);
         fstWriterEmitDumpActive(fst_ctx, 0);
-        last_time = now;
+        std::string xs;
+        double nan = std::strtod("NaN", nullptr);
+        for (size_t k = tracked.size(); k > 0; --k) {
+            uint32_t i = tracked[k - 1];
+            if (items[i].kind == 4) continue;
+            if (items[i].kind == 3) {
+                fstWriterEmitValueChange(fst_ctx, fst_handles[i], &nan);
+            } else {
+                xs.assign(items[i].width, 'x');
+                fstWriterEmitValueChange(fst_ctx, fst_handles[i], xs.c_str());
+            }
+        }
     }
 #endif
 }
 
 void WaveDumper::set_dumpon(void* sim, uint64_t now) {
-    if (!dump_off) return;
+    if (format == DumpFormat::NONE || !dump_off) return;
     dump_off = false;
-    if (!header_emitted) return;
-    if (format == DumpFormat::VCD && vcd_fp) {
-        if (now != last_time) {
-            char tbuf[32];
-            int n = std::snprintf(tbuf, sizeof(tbuf), "#%llu\n", static_cast<unsigned long long>(now));
-            vcd_write(tbuf, size_t(n));
-            last_time = now;
-        }
-        vcd_puts("$dumpon\n");
-        for (size_t i = 0; i < vars.size(); ++i) {
-            if (var_flags[i] != 0) {
-                var_flags[i] = 1;
-                vars[i].emit_fn(sim, *this, uint32_t(i));
-            }
-        }
-        vcd_puts("$end\n");
-    }
-#ifdef IVL_RT_HAVE_FST
-    else if (fst_ctx) {
-        fstWriterEmitTimeChange(fst_ctx, now);
-        fstWriterEmitDumpActive(fst_ctx, 1);
-        for (size_t i = 0; i < vars.size(); ++i) {
-            if (var_flags[i] != 0) {
-                var_flags[i] = 1;
-                vars[i].emit_fn(sim, *this, uint32_t(i));
-            }
-        }
-        last_time = now;
-    }
-#endif
+    if (status != 2) return;
+    cur_time = now;
+    stamp();
     dirty_list.clear();
+    if (vcd_fp) vcd_puts("$dumpon\n");
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) fstWriterEmitDumpActive(fst_ctx, 1);
+#endif
+    emit_tracked(sim);
+    if (vcd_fp) vcd_puts("$end\n");
 }
 
 void WaveDumper::dumpall(void* sim, uint64_t now) {
-    if (!header_emitted || dump_off) return;
-    if (format == DumpFormat::VCD && vcd_fp) {
-        if (now != last_time) {
-            char tbuf[32];
-            int n = std::snprintf(tbuf, sizeof(tbuf), "#%llu\n", static_cast<unsigned long long>(now));
-            vcd_write(tbuf, size_t(n));
-            last_time = now;
-        }
-        vcd_puts("$dumpall\n");
-        for (size_t i = 0; i < vars.size(); ++i) {
-            if (var_flags[i] != 0) {
-                var_flags[i] = 1;
-                vars[i].emit_fn(sim, *this, uint32_t(i));
-            }
-        }
-        vcd_puts("$end\n");
-    }
-#ifdef IVL_RT_HAVE_FST
-    else if (fst_ctx) {
-        if (now != last_time) {
-            fstWriterEmitTimeChange(fst_ctx, now);
-            last_time = now;
-        }
-        for (size_t i = 0; i < vars.size(); ++i) {
-            if (var_flags[i] != 0) {
-                var_flags[i] = 1;
-                vars[i].emit_fn(sim, *this, uint32_t(i));
-            }
-        }
-    }
-#endif
+    if (status != 2 || dump_off) return;
+    cur_time = now;
+    stamp();
     dirty_list.clear();
+    if (vcd_fp) vcd_puts("$dumpall\n");
+    emit_tracked(sim);
+    if (vcd_fp) vcd_puts("$end\n");
 }
 
 void WaveDumper::dumpflush() {
-    if (format == DumpFormat::VCD && vcd_fp) {
+    if (vcd_fp) {
         vcd_flush_buf();
         std::fflush(vcd_fp);
     }
 #ifdef IVL_RT_HAVE_FST
     else if (fst_ctx) {
+        // fstapi's parallel writer corrupts the file when flushed on demand
+        // (small sections), so stay serial once $dumpflush has been used.
+#ifdef FST_WRITER_PARALLEL
+        fstWriterSetParallelMode(fst_ctx, 0);
+#endif
         fstWriterFlushContext(fst_ctx);
     }
 #endif
 }
 
-void WaveDumper::close() {
+void WaveDumper::close(uint64_t now) {
+    if (status == 2 && !dump_off && !dump_full) {
+        cur_time = now;
+        stamp();
+    }
     if (vcd_fp) {
         vcd_flush_buf();
         std::fclose(vcd_fp);

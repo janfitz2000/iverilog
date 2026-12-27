@@ -1,0 +1,13 @@
+before
+VCD info: dumpfile work/tgtcpp_dumpvars.vcd opened for output.
+VCD warning: array word top.mem[2] will conflict with an escaped identifier.
+VCD warning: array word top.mem[3] will conflict with an escaped identifier.
+VCD warning: ivltests/tgtcpp_dumpvars.v:16: $dumpfile called after $dumpvars started,
+                                            using existing file (work/tgtcpp_dumpvars.vcd).
+VCD warning: ignoring signals in previously scanned scope top.u1.
+VCD warning: skipping signal top.u1.r, it was previously included.
+VCD warning: skipping signal top.mem[3], it was previously included.
+VCD warning: ignoring signals in previously scanned scope top.u1.
+after
+VCD warning: $dumpvars ignored, previously called at simtime 0
+PASSED

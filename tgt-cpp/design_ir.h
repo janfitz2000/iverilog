@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <set>
+#include <utility>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -197,6 +199,15 @@ struct DesignIR {
     std::vector<EventInfo> events;
     std::vector<ProcInfo> procs;
     std::vector<DynLink> dyn_links;
+
+    // Waveform dump items are numbered: signals, then named events, then parameters.
+    std::vector<int32_t> dump_sigs;
+    std::vector<int32_t> dump_events;
+    std::vector<std::pair<int32_t, ivl_parameter_t>> dump_params; // (scope id, parameter)
+    std::set<int32_t> dump_arrays; // array sig ids named in $dumpvars
+    std::vector<std::pair<std::string, unsigned>> dump_param_args; // parameter args of $dumpvars
+    int32_t dump_item_of_sig(int32_t sig_id) const;
+    int32_t dump_item_of_event(int32_t event_id) const;
 
     std::unordered_map<ivl_scope_t, int32_t> scope_map;
     std::unordered_map<ivl_signal_t, int32_t> sig_map;
