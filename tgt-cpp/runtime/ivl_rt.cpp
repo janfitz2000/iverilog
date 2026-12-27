@@ -442,6 +442,12 @@ static inline uint8_t fg1_resolve_val(const Resolv1Desc& r, const uint8_t* drv_s
         }
         if (r.hiz_default != 0) acc = resolve_scalar8(acc, r.hiz_default);
         return scalar8_to_bit4(acc);
+    } else if (r.is_wired >= 3) {
+        uint8_t acc = 0x00;
+        for (uint16_t k = 0; k < cnt; ++k) {
+            acc = resolve_wired_scalar8(acc, dp[k], r.is_wired == 3);
+        }
+        return scalar8_to_bit4(acc);
     } else if (r.is_wired == 1) {
         uint8_t acc = BIT4_Z;
         for (uint16_t k = 0; k < cnt; ++k) {

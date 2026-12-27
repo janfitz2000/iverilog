@@ -944,6 +944,7 @@ void DesignIR::rebuild_nexus_metadata() {
         nx.stype = IVL_SIT_TRI;
         nx.is_strength_aware = false;
         nx.has_vec8 = false;
+        nx.wired_s8 = false;
         nx.store_vec8 = false;
         nx.used_in_fmt_v = false;
         nx.has_reg_driver = false;
@@ -1101,6 +1102,27 @@ void DesignIR::rebuild_nexus_metadata() {
         }
     }
 
+    // A wor/wand net with a non-strong driver must be resolved by strength.
+    const std::vector<bool> weak = weak_nets();
+    for (auto& nx : nexuses) {
+        if (nx.canon_id != nx.id || nx.drivers.size() < 2 ||
+            (nx.stype != IVL_SIT_TRIAND && nx.stype != IVL_SIT_TRIOR)) continue;
+        for (const auto& dr : nx.drivers) {
+            if (dr.str0 != IVL_DR_STRONG || dr.str1 != IVL_DR_STRONG) nx.wired_s8 = true;
+            if (dr.kind == DriverKind::LOGIC) {
+                const LogicInfo& l = logics[dr.obj_id];
+                if (ivl_logic_type(l.log) == IVL_LO_BUFT && l.in_nex[0] >= 0 && weak[l.in_nex[0]])
+                    nx.wired_s8 = true;
+            } else if (dr.kind == DriverKind::LPM) {
+                const LpmInfo& lp = lpms[dr.obj_id];
+                ivl_lpm_type_t lt = ivl_lpm_type(lp.lpm);
+                if (lt != IVL_LPM_PART_PV && lt != IVL_LPM_CONCATZ) continue;
+                for (int32_t in : lp.in_nex) if (in >= 0 && weak[in]) nx.wired_s8 = true;
+            }
+        }
+        if (nx.wired_s8) nx.is_strength_aware = true;
+    }
+
     // Identify pure compile-time constant nexuses and seed has_vec8
     for (auto& nx : nexuses) {
         if (nx.canon_id != nx.id) continue;
@@ -1113,7 +1135,7 @@ void DesignIR::rebuild_nexus_metadata() {
             }
         }
         if (nx.stype == IVL_SIT_TRI0 || nx.stype == IVL_SIT_TRI1 ||
-            (nx.drivers.size() > 1 && nx.stype != IVL_SIT_TRIAND && nx.stype != IVL_SIT_TRIOR)) {
+            (nx.drivers.size() > 1 && !nx.wired4())) {
             nx.has_vec8 = true;
         }
         for (const auto& dr : nx.drivers) {
@@ -1180,7 +1202,7 @@ void DesignIR::rebuild_nexus_metadata() {
         if (out_nex < 0) return false;
         const NexInfo& onx = nexuses[out_nex];
         return onx.store_vec8 ||
-               (onx.drivers.size() > 1 && onx.stype != IVL_SIT_TRIAND && onx.stype != IVL_SIT_TRIOR);
+               (onx.drivers.size() > 1 && !onx.wired4());
     };
     bool s8_changed = true;
     while (s8_changed) {

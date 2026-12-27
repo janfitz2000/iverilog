@@ -256,6 +256,8 @@ void ConeOpt::build(DesignIR& ir) {
             rdesc.drv_off = uint32_t(fg1_init_drv_s8.size());
             rdesc.drv_cnt = uint16_t(nx.drivers.size());
             rdesc.is_wired = (nx.stype == IVL_SIT_TRIAND) ? 1 : ((nx.stype == IVL_SIT_TRIOR) ? 2 : 0);
+            if (nx.wired_s8) rdesc.is_wired += 2; // 3/4: wired logic by strength
+            const bool wired4 = nx.wired4();
             rdesc.hiz_default = (nx.stype == IVL_SIT_TRI0) ? make_s8(B4_0, 5, 5)
                               : (nx.stype == IVL_SIT_TRI1) ? make_s8(B4_1, 5, 5) : 0x00;
             fg1_resolv.push_back(rdesc);
@@ -263,7 +265,7 @@ void ConeOpt::build(DesignIR& ir) {
             for (size_t d = 0; d < nx.drivers.size(); ++d) {
                 const DriverRef& dr = nx.drivers[d];
                 if (dr.kind == DriverKind::LOGIC) {
-                    fg1_init_drv_s8.push_back(rdesc.is_wired ? B4_Z : 0x00);
+                    fg1_init_drv_s8.push_back(wired4 ? B4_Z : 0x00);
                     const LogicInfo& l = ir.logics[dr.obj_id];
                     logic_in_fg1[l.id] = true;
                     uint8_t op = 0;
@@ -273,7 +275,7 @@ void ConeOpt::build(DesignIR& ir) {
                     g.n_in = uint16_t(l.in_nex.size());
                     g.str0 = l.str0;
                     g.str1 = l.str1;
-                    g.is_strength = (rdesc.is_wired == 0) ? 1 : 0;
+                    g.is_strength = wired4 ? 0 : 1;
                     g.is_uniform = l.delay.is_uniform() ? 1 : 0;
                     g.drv_slot = uint16_t(d);
                     g.resolv_idx = ridx;
@@ -287,13 +289,13 @@ void ConeOpt::build(DesignIR& ir) {
                     const ConstInfo& ci = ir.consts[dr.obj_id];
                     const char* bits = ivl_const_bits(ci.con);
                     uint8_t b4 = (bits && ivl_const_width(ci.con) > 0) ? char_to_b4(bits[0]) : B4_X;
-                    fg1_init_drv_s8.push_back(rdesc.is_wired ? b4 : make_s8(b4, ci.str0, ci.str1));
+                    fg1_init_drv_s8.push_back(wired4 ? b4 : make_s8(b4, ci.str0, ci.str1));
                 } else if (dr.kind == DriverKind::PULLUP) {
                     const LogicInfo& l = ir.logics[dr.obj_id];
-                    fg1_init_drv_s8.push_back(rdesc.is_wired ? B4_1 : make_s8(B4_1, l.str0, l.str1));
+                    fg1_init_drv_s8.push_back(wired4 ? B4_1 : make_s8(B4_1, l.str0, l.str1));
                 } else if (dr.kind == DriverKind::PULLDOWN) {
                     const LogicInfo& l = ir.logics[dr.obj_id];
-                    fg1_init_drv_s8.push_back(rdesc.is_wired ? B4_0 : make_s8(B4_0, l.str0, l.str1));
+                    fg1_init_drv_s8.push_back(wired4 ? B4_0 : make_s8(B4_0, l.str0, l.str1));
                 }
             }
         } else if (nx.drivers.size() == 1 && nx.stype == IVL_SIT_TRI &&
@@ -400,8 +402,7 @@ void ConeOpt::build(DesignIR& ir) {
             dn.is_real = (ir.nexuses[l.out_nex].vtype == IVL_VT_REAL);
             dn.is_scalar_1bit = (!dn.is_real && ir.nexuses[l.out_nex].width == 1);
             dn.is_strength = ir.nexuses[l.out_nex].is_strength_aware &&
-                             ir.nexuses[l.out_nex].stype != IVL_SIT_TRIAND &&
-                             ir.nexuses[l.out_nex].stype != IVL_SIT_TRIOR;
+                             !ir.nexuses[l.out_nex].wired4();
             for (int32_t inx : l.in_nex) add_unique(dn.in_nex, inx);
             delayed_nodes.push_back(std::move(dn));
         } else {
@@ -470,8 +471,7 @@ void ConeOpt::build(DesignIR& ir) {
             dn.is_real = (ir.nexuses[lp.out_nex].vtype == IVL_VT_REAL);
             dn.is_scalar_1bit = (!dn.is_real && ir.nexuses[lp.out_nex].width == 1);
             dn.is_strength = ir.nexuses[lp.out_nex].is_strength_aware &&
-                             ir.nexuses[lp.out_nex].stype != IVL_SIT_TRIAND &&
-                             ir.nexuses[lp.out_nex].stype != IVL_SIT_TRIOR;
+                             !ir.nexuses[lp.out_nex].wired4();
             for (int32_t inx : lp.in_nex) add_unique(dn.in_nex, inx);
             add_unique(dn.in_nex, lp.sel_nex);
             add_extra_lpm_deps(dn.in_nex);
@@ -504,8 +504,7 @@ void ConeOpt::build(DesignIR& ir) {
         dn.is_real = (ir.nexuses[c.out_nex].vtype == IVL_VT_REAL);
         dn.is_scalar_1bit = (!dn.is_real && ir.nexuses[c.out_nex].width == 1);
         dn.is_strength = ir.nexuses[c.out_nex].is_strength_aware &&
-                         ir.nexuses[c.out_nex].stype != IVL_SIT_TRIAND &&
-                         ir.nexuses[c.out_nex].stype != IVL_SIT_TRIOR;
+                             !ir.nexuses[c.out_nex].wired4();
         delayed_nodes.push_back(std::move(dn));
     }
 

@@ -1932,3 +1932,4 @@ tgtcpp_clog2		vvp_tests/tgtcpp_clog2.json
 tgtcpp_format			vvp_tests/tgtcpp_format.json
 tgtcpp_strength_assign		vvp_tests/tgtcpp_strength_assign.json
 tgtcpp_strength_force		vvp_tests/tgtcpp_strength_force.json
+tgtcpp_strength_wired		vvp_tests/tgtcpp_strength_wired.json

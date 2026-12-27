@@ -104,6 +104,11 @@ struct NexInfo {
     std::vector<DriverRef> drivers;
     std::vector<int32_t> sig_ids; // all signals attached to this canonical nexus
     std::vector<int32_t> dump_var_ids;
+    bool wired_s8 = false; // wor/wand that needs strength resolution
+    // wor/wand resolved on plain 4-state values
+    bool wired4() const {
+        return (stype == IVL_SIT_TRIAND || stype == IVL_SIT_TRIOR) && !wired_s8;
+    }
 };
 
 struct LogicInfo {

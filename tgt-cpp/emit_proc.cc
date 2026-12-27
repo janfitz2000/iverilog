@@ -2341,7 +2341,7 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
         std::string lit = vec4_lit_from_bits(ivl_const_bits(c.con), ivl_const_width(c.con));
         int32_t slot = find_slot(c.out_nex, DriverKind::CONST, c.id);
         if (slot >= 0) {
-            bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
+            bool is_wired = nx.wired4();
             if (is_wired) {
                 out.line("drv_%d_%d = %s;", c.out_nex, slot, lit.c_str());
             } else {
@@ -2383,7 +2383,7 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
         std::string lit = vec4_lit_from_bits(bits.c_str(), nx.width);
         int32_t slot = find_slot(l.out_nex, dk, l.id);
         if (slot >= 0) {
-            bool is_wired = (nx.stype == IVL_SIT_TRIAND || nx.stype == IVL_SIT_TRIOR);
+            bool is_wired = nx.wired4();
             if (is_wired) {
                 out.line("drv_%d_%d = %s;", l.out_nex, slot, lit.c_str());
             } else {
