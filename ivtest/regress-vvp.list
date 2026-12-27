@@ -1931,3 +1931,6 @@ tgtcpp_twostate_temp		vvp_tests/tgtcpp_twostate_temp.json
 tgtcpp_clog2		vvp_tests/tgtcpp_clog2.json
 tgtcpp_format			vvp_tests/tgtcpp_format.json
 tgtcpp_dumpvars			vvp_tests/tgtcpp_dumpvars.json
+tgtcpp_stop		vvp_tests/tgtcpp_stop.json
+tgtcpp_monitor_off		vvp_tests/tgtcpp_monitor_off.json
+tgtcpp_monitor		vvp_tests/tgtcpp_monitor.json

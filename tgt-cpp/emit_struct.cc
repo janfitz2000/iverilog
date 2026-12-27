@@ -948,6 +948,14 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             for (int32_t dlid : opt.nex_dyn_links[nx.id]) {
                 out.line("run_dyn_link_%d();", dlid);
             }
+            for (const MonWatch& w : nx.mon_watch) {
+                if (!w.width || is_real) {
+                    out.line("if (mon_id == %d) mon_touch();", w.mon_id);
+                } else {
+                    out.line("if (mon_id == %d && !ivl_rt::part_select<%u>(%s, %u, false).eeq(ivl_rt::part_select<%u>(%s, %u, false))) mon_touch();",
+                             w.mon_id, w.width, old_expr, w.lo, w.width, new_expr, w.lo);
+                }
+            }
         };
 
         out.line("%s void set_n%d(%s _nv) {", large_netlist ? "__attribute__((noinline))" : "inline", nx.id, ptype.c_str());
@@ -989,6 +997,14 @@ void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& 
             out.line("void set_s8_%d(const ivl_rt::Vec8<%u>& _v8) {", nx.id, nx.width);
             out.indent++;
             out.line("bool _s8chg = !_v8.eeq(s8_%d);", nx.id);
+            for (const MonWatch& w : nx.mon_watch) {
+                if (!w.width) {
+                    out.line("if (mon_id == %d && _s8chg) mon_touch();", w.mon_id);
+                } else {
+                    out.line("if (mon_id == %d && std::memcmp(&_v8.s[%u], &s8_%d.s[%u], %u)) mon_touch();",
+                             w.mon_id, w.lo, nx.id, w.lo, w.width);
+                }
+            }
             out.line("if (_s8chg) s8_%d = _v8;", nx.id);
             out.line("auto _old_n = n%d;", nx.id);
             out.line("set_n%d(_v8.reduce4());", nx.id);

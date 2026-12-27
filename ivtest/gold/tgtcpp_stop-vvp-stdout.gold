@@ -1,0 +1,4 @@
+m 0
+PASSED
+ivltests/tgtcpp_stop.v:10: $stop called at 1 (1s)
+final

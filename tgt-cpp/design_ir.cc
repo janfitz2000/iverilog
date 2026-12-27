@@ -692,6 +692,77 @@ static void mark_expr_fmt_v(DesignIR& ir, ivl_expr_t ex) {
     }
 }
 
+// Record what a $monitor argument watches. Only signals, array words and
+// constant selects of them have change events; other expressions are only
+// compared by value at the end of each time step.
+static void add_monitor_watch(DesignIR& ir, ivl_expr_t ex, int32_t mon_id) {
+    if (!ex) return;
+    MonWatch w;
+    w.mon_id = mon_id;
+    if (ivl_expr_type(ex) == IVL_EX_SELECT) {
+        ivl_expr_t base = ivl_expr_oper2(ex);
+        if (!base) { add_monitor_watch(ir, ivl_expr_oper1(ex), mon_id); return; }
+        uint64_t lo = 0;
+        if (!extract_const_u64(base, lo)) return;
+        w.lo = unsigned(lo);
+        w.width = ivl_expr_width(ex);
+        ex = ivl_expr_oper1(ex);
+    }
+    if (ivl_expr_type(ex) != IVL_EX_SIGNAL) return;
+    int32_t sid = ir.sig_id_of(ivl_expr_signal(ex));
+    if (sid < 0) return;
+    SignalInfo& s = ir.sigs[sid];
+    if (w.width && uint64_t(w.lo) + w.width > s.width) return;
+    ivl_expr_t idx = ivl_expr_oper1(ex);
+    if (s.is_array) {
+        if (!idx || !extract_const_u64(idx, w.word) || w.word >= s.array_count) return;
+        if (s.word_nex_ids.empty()) s.mon_watch.push_back(w);
+        else if (w.word < s.word_nex_ids.size() && s.word_nex_ids[w.word] >= 0)
+            ir.nexuses[s.word_nex_ids[w.word]].mon_watch.push_back(w);
+    } else if (s.nex_id >= 0) {
+        ir.nexuses[s.nex_id].mon_watch.push_back(w);
+    }
+}
+
+void DesignIR::collect_monitor_watches() {
+    for (size_t id = 0; id < monitor_stmts.size(); ++id) {
+        ivl_statement_t st = monitor_stmts[id];
+        for (unsigned i = 0; i < ivl_stmt_parm_count(st); ++i) {
+            add_monitor_watch(*this, ivl_stmt_parm(st, i), int32_t(id));
+        }
+    }
+}
+
+// $strobe and $monitor read their arguments at the end of the time step, when
+// an automatic frame may be gone (IEEE 1364 17.1).
+static bool expr_reads_auto(const DesignIR& ir, ivl_expr_t ex) {
+    if (!ex) return false;
+    switch (ivl_expr_type(ex)) {
+        case IVL_EX_SIGNAL: {
+            int32_t sid = ir.sig_id_of(ivl_expr_signal(ex));
+            if (sid >= 0 && ir.sigs[sid].is_auto) return true;
+            return expr_reads_auto(ir, ivl_expr_oper1(ex));
+        }
+        case IVL_EX_BINARY:
+        case IVL_EX_SELECT:
+            return expr_reads_auto(ir, ivl_expr_oper1(ex)) || expr_reads_auto(ir, ivl_expr_oper2(ex));
+        case IVL_EX_UNARY:
+            return expr_reads_auto(ir, ivl_expr_oper1(ex));
+        case IVL_EX_TERNARY:
+            return expr_reads_auto(ir, ivl_expr_oper1(ex)) || expr_reads_auto(ir, ivl_expr_oper2(ex)) ||
+                   expr_reads_auto(ir, ivl_expr_oper3(ex));
+        case IVL_EX_CONCAT:
+        case IVL_EX_UFUNC:
+        case IVL_EX_SFUNC:
+            for (unsigned i = 0; i < ivl_expr_parms(ex); ++i) {
+                if (expr_reads_auto(ir, ivl_expr_parm(ex, i))) return true;
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
 void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
     if (!st || errors > 0) return;
     ivl_statement_type_t stype = ivl_statement_type(st);
@@ -834,7 +905,19 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
                     }
                 }
             }
-            if (has_v) {
+            bool is_monitor = is_fmt_task && std::strncmp(name, "$monitor", 8) == 0;
+            if (is_fmt_task && (is_monitor || std::strncmp(name, "$strobe", 7) == 0)) {
+                for (unsigned i = 0; i < nparms; ++i) {
+                    if (expr_reads_auto(*this, ivl_stmt_parm(st, i))) {
+                        sorry_msg(*this, ivl_stmt_file(st), ivl_stmt_lineno(st),
+                                  "automatic variables in $strobe/$monitor arguments are not supported in tgt-cpp");
+                        return;
+                    }
+                }
+            }
+            if (is_monitor) monitor_stmts.push_back(st);
+            // $monitor also redisplays on a strength-only change of an argument.
+            if (has_v || is_monitor) {
                 for (unsigned i = 0; i < nparms; ++i) {
                     mark_expr_fmt_v(*this, ivl_stmt_parm(st, i));
                 }
@@ -1778,6 +1861,8 @@ bool DesignIR::build(ivl_design_t des) {
     // 5. Resolve nexuses (BUFZ elision, driver lists, strength flags, const folding)
     resolve_nexuses();
     if (errors > 0) return false;
+
+    collect_monitor_watches();
 
     // 6. Classify Tier-0 vs Tier-1 processes
     classify_processes();

@@ -1639,6 +1639,17 @@ struct Scheduler {
     inline void push_nba64(Nba64Fn fn64, uint32_t target_id, uint64_t a, uint64_t b) noexcept {
         nba_q.push({nullptr, fn64, target_id, 0, a, b});
     }
+    // $stop ends a non-interactive run at once (vvp -n): nothing still queued
+    // in this time step runs, including $strobe and $monitor.
+    void stop_now() noexcept {
+        active_q.clear();
+        inactive_q.clear();
+        nba_q.clear();
+        rosync_q.clear();
+        monitor_hook = nullptr;
+        finish_req = true;
+    }
+
     inline void push_rosync(EventFn fn, uint32_t id = 0, uint32_t aux = 0) noexcept {
         rosync_q.push({fn, id, aux});
     }
