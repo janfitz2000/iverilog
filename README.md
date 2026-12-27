@@ -9,7 +9,7 @@ For build isolation rules, full CLI reference, architecture map, and test/benchm
 
 ### Install
 
-Linux is what this fork is tested on. The Windows (MSYS2) CI jobs currently fail to build `tgt-cpp`; use upstream Icarus Verilog there.
+CI builds and tests both modes on Ubuntu, macOS and Windows (MSYS2). On Ubuntu/Debian:
 
 ```bash
 sudo apt-get install -y build-essential autoconf automake bison flex gperf zlib1g-dev libbz2-dev
@@ -24,7 +24,18 @@ make install
 export PATH="$HOME/iverilog-install/bin:$PATH"
 ```
 
-Compiled mode runs `g++` (C++20) each time you build a design, so `g++` must also be on the machine where you use it. `zlib` and `bzip2` are needed for LXT dumps.
+On macOS, install a recent `bison` first (`brew install bison`, then put it on your `PATH`).
+
+On Windows, build and install the MSYS2 package from a UCRT64, CLANG64 or CLANGARM64 shell, with `git` and `base-devel` installed:
+
+```bash
+git clone https://github.com/janfitz2000/iverilog.git
+cd iverilog/msys2
+makepkg-mingw -sCLf
+pacman -U *.zst
+```
+
+Compiled mode runs the C++ compiler (`g++`, or `clang++` on macOS and the CLANG MSYS2 environments; C++20) each time you build a design, so it must also be on the machine where you use it. On MSYS2 that is the `cc` package of your environment, for example `mingw-w64-ucrt-x86_64-cc`. `zlib` and `bzip2` are needed for LXT dumps.
 
 ### Quick Start
 
@@ -102,7 +113,7 @@ Its speed figures come from the author, and the fixes since `7094b7f` have not b
 
 ### Testing
 
-`make check` in the build directory is a quick smoke test. The full regression suites, fuzzer and benchmarks are described in [`AGENTS.md`](AGENTS.md#exact-test--benchmark-commands), with the latest results.
+`make check` in the build directory is a quick smoke test. `tools/cpp_smoke.sh` checks compiled mode in the installed copy. The full regression suites, fuzzer and benchmarks are described in [`AGENTS.md`](AGENTS.md#exact-test--benchmark-commands), with the latest results.
 
 ---
 

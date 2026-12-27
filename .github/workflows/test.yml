@@ -5,7 +5,6 @@ on:
   push:
     branches:
       - master
-      - claude/adoring-brown-jf4tem
   # All pull_requests trigger a retest.
   pull_request:
   workflow_dispatch:

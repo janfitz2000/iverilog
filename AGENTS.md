@@ -57,7 +57,7 @@ $PREFIX/bin/vvp -M- -M $LIB sim.vvp
 | `-pemit_only=1` | Emit generated C++ source to `-o <path>` without invoking the C++ compiler. |
 | `-pkeep_cpp=1` | Keep generated `<out>.cpp` alongside the compiled binary (normally removed on success; always kept on C++ compile error). |
 
-> **Precompiled Header (PCH):** When compiling with the default `g++` at `-O2`, `tgt-cpp` automatically uses `<prefix>/lib/ivl/cpp_rt/pch_O2/ivl_rt.hpp.gch` to cut C++ compile time. FTLC compiles `ivl_rt.cpp` + vendored `fst/*.c` directly into a static executable (no `.a`/`.gch`/`-lz` needed).
+> **Precompiled Header (PCH):** When compiling with the default `g++` at `-O2`, `tgt-cpp` automatically uses `<prefix>/lib/ivl/cpp_rt/pch_O2/ivl_rt.hpp.gch` to cut C++ compile time. It is not used with clang, whose precompiled headers depend on the build tree. FTLC compiles `ivl_rt.cpp` + vendored `fst/*.c` directly into a static executable (no `.a`/`.gch`/`-lz` needed).
 
 ### Runtime Flags (Compiled `tgt-cpp` Executables)
 
@@ -238,6 +238,7 @@ Upstream `vvp` runs each of these in under 3.1 s, so with `g++` several of them 
 
 ### Phase 0 — Verification & Benchmarking Infrastructure
 - `tools/diff_fuzz.py`: Seeded differential equivalence fuzzer (stdout + canonical VCD + FST).
+- `tools/cpp_smoke.sh`: Quick check that compiled mode works in the installed copy (`tgtcpp_*` designs against `vvp`, and the VCD/FST/LXT/LXT2 writers). `.github/workflows/test.yml` runs it on Linux, macOS and Windows.
 - `tools/tgt_cpp_reg.py`: Full 5-suite `tgt-cpp` vs baseline `vvp` regression runner.
 - `benchmarks/01_rtl_datapath.v` .. `05_waveform_dump.v`, `gen_scale.py`, `run_bench.py`: Core & scaling benchmark harness.
 - `.github/workflows/perf-conformance.yml`: CI workflow for conformance & performance checks.
