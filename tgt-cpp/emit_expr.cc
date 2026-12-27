@@ -692,8 +692,11 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
 
             // Arithmetic & Bitwise
             bool is_s = (ivl_expr_signed(le) != 0) && (ivl_expr_signed(re) != 0);
-            std::string lv = pad_expr(emit_expr_vec4(ir, le, cur_scope_id, cur_func_scope), ivl_expr_width(le), ew, is_s);
-            std::string rv = pad_expr(emit_expr_vec4(ir, re, cur_scope_id, cur_func_scope), ivl_expr_width(re), ew, is_s);
+            // As in vvp, each operand is extended by its own signedness. This
+            // matters for delay scaling, which multiplies a narrow signed
+            // operand by an unsigned 64-bit constant.
+            std::string lv = pad_expr(emit_expr_vec4(ir, le, cur_scope_id, cur_func_scope), ivl_expr_width(le), ew, ivl_expr_signed(le) != 0);
+            std::string rv = pad_expr(emit_expr_vec4(ir, re, cur_scope_id, cur_func_scope), ivl_expr_width(re), ew, ivl_expr_signed(re) != 0);
             if (op == 'm' || op == 'M') {
                 const char* cmp = (op == 'm') ? (is_s ? "lt_s" : "lt_u") : (is_s ? "gt_s" : "gt_u");
                 return "([&]() { auto _l = " + lv + "; auto _r = " + rv + "; auto _c = _l." + cmp +

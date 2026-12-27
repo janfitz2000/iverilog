@@ -153,6 +153,7 @@ uint32_t Scheduler::alloc_nba_fut(const void* src, size_t nbytes) {
 
 __attribute__((noinline, cold))
 void Scheduler::schedule_overflow(uint64_t target, EventFn fn, uint32_t id, uint32_t aux, uint8_t region) {
+    if (target < now) target = ~0ULL; // e.g. a negative delay: never wrap into the past
     overflow.push_back({target, ovf_seq++, {fn, id, aux}, region});
     std::push_heap(overflow.begin(), overflow.end(), std::greater<OverflowEntry>{});
 }

@@ -512,8 +512,10 @@ static std::string emit_delay_expr_u64(const DesignIR& ir, ivl_expr_t e, uint64_
                std::to_string(scale) + ".0; if (!std::isfinite(_dr)) return 0ULL; "
                "double _r = std::round(_dr); return (_r >= 0.0) ? uint64_t(_r) : uint64_t(int64_t(_r)); })()";
     }
+    // A negative signed delay is sign-extended to 64 bits (IEEE 1364 9.7.1).
+    const char* val = ivl_expr_signed(e) ? "uint64_t(_de.to_i64_signed())" : "_de.to_u64()";
     return "([&]() -> uint64_t { auto _de = " + emit_expr_vec4(ir, e, -1) +
-           "; return _de.has_xz() ? 0ULL : (_de.to_u64() * " + std::to_string(scale) + "ULL); })()";
+           "; return _de.has_xz() ? 0ULL : (" + val + " * " + std::to_string(scale) + "ULL); })()";
 }
 
 void emit_sim_state_and_struct(CodeBuf& out, const DesignIR& ir, const ConeOpt& opt) {
