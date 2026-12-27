@@ -2442,27 +2442,30 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
             out.line("set_n%d(%s);", l.out_nex, lit.c_str());
         }
     }
-    // Run full initial combinational sweep (excluding input-bearing UFUNC LPMs whose inputs weren't dirtied above)
-    if (!opt.comb_nodes.empty()) {
-        out.line("for (uint32_t _t = 0; _t < %zu; ++_t) comb_dirty[_t >> 6] |= (1ULL << (_t & 63));",
-                 opt.comb_nodes.size());
-        for (size_t tid = 0; tid < opt.comb_nodes.size(); ++tid) {
-            const CombNode& cn = opt.comb_nodes[tid];
-            if (cn.kind == CombKind::LPM &&
-                ivl_lpm_type(ir.lpms[cn.obj_id].lpm) == IVL_LPM_UFUNC &&
-                !ir.lpms[cn.obj_id].in_nex.empty()) {
-                bool any_const_in = false;
-                for (int32_t inx : ir.lpms[cn.obj_id].in_nex) {
-                    if (inx >= 0 && (ir.nexuses[inx].is_const ||
-                        (ir.nexuses[inx].drivers.size() == 1 && ir.nexuses[inx].drivers[0].kind == DriverKind::CONST))) {
-                        any_const_in = true;
-                        break;
-                    }
-                }
-                if (!any_const_in) {
-                    out.line("comb_dirty[%zu] &= ~(1ULL << %zu);", tid >> 6, tid & 63);
-                }
+    // Run full initial combinational sweep. Like vvp, every function call is
+    // evaluated at time 0, also when none of its inputs ever changes. A call
+    // with no constant input is left to init_ufunc(), which runs after the
+    // processes, so that it sees what they assign at time 0.
+    std::vector<uint64_t> ufunc_wait((opt.comb_nodes.size() + 63) / 64, 0);
+    for (size_t tid = 0; tid < opt.comb_nodes.size(); ++tid) {
+        const CombNode& cn = opt.comb_nodes[tid];
+        if (cn.kind != CombKind::LPM || ivl_lpm_type(ir.lpms[cn.obj_id].lpm) != IVL_LPM_UFUNC) continue;
+        bool any_const_in = ir.lpms[cn.obj_id].in_nex.empty();
+        for (int32_t inx : ir.lpms[cn.obj_id].in_nex) {
+            if (inx >= 0 && (ir.nexuses[inx].is_const ||
+                (ir.nexuses[inx].drivers.size() == 1 && ir.nexuses[inx].drivers[0].kind == DriverKind::CONST))) {
+                any_const_in = true;
+                break;
             }
+        }
+        if (!any_const_in) ufunc_wait[tid >> 6] |= (1ULL << (tid & 63));
+    }
+    if (!opt.comb_nodes.empty()) {
+        out.line("for (uint32_t _t = 0; _t < %zu; ++_t) if (!ufunc_waits(_t)) comb_dirty[_t >> 6] |= (1ULL << (_t & 63));",
+                 opt.comb_nodes.size());
+        // Calls already marked by an input change are evaluated now.
+        for (size_t w = 0; w < ufunc_wait.size(); ++w) {
+            if (ufunc_wait[w]) out.line("ufunc_seen[%zu] = comb_dirty[%zu];", w, w);
         }
         out.line("comb_sweep();");
     } else {
@@ -2471,6 +2474,31 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
     out.indent--;
     out.line("}");
     out.line("static void init_consts_cb(void* _s, uint32_t, uint32_t) { static_cast<Sim*>(_s)->init_consts(); }");
+
+    bool has_ufunc_wait = false;
+    if (!opt.comb_nodes.empty()) {
+        std::string words;
+        for (uint64_t w : ufunc_wait) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "0x%llxULL,", static_cast<unsigned long long>(w));
+            words += buf;
+            has_ufunc_wait = has_ufunc_wait || (w != 0);
+        }
+        out.line("static bool ufunc_waits(uint32_t _t) {");
+        out.line("  static constexpr uint64_t _w[] = {%s};", words.c_str());
+        out.line("  return (_w[_t >> 6] >> (_t & 63)) & 1ULL;");
+        out.line("}");
+    }
+    if (has_ufunc_wait) {
+        out.line("uint64_t ufunc_seen[%zu] = {};", ufunc_wait.size());
+        out.line("static void init_ufunc_cb(void* _s, uint32_t, uint32_t) {");
+        out.indent++;
+        out.line("Sim* self = static_cast<Sim*>(_s);");
+        out.line("for (uint32_t _t = 0; _t < %zu; ++_t)", opt.comb_nodes.size());
+        out.line("  if (ufunc_waits(_t) && !((self->ufunc_seen[_t >> 6] >> (_t & 63)) & 1ULL)) self->mark_comb_dirty(_t);");
+        out.indent--;
+        out.line("}");
+    }
 
     // 7. Emit init_sim()
     out.line("void init_sim() {");
@@ -2555,6 +2583,10 @@ void emit_funcs_tasks_and_procs(CodeBuf& out, const DesignIR& ir, const ConeOpt&
                 out.line("sched.push_active(run_proc_%d, 0);", pr.id);
             }
         }
+    }
+
+    if (has_ufunc_wait) {
+        out.line("sched.push_active(init_ufunc_cb);");
     }
 
     // Stage D: Tier-0 t0_trigger processes in inactive_q
