@@ -128,6 +128,109 @@ static std::string int_arg_expr(const DesignIR& ir, ivl_expr_t ex, int32_t cur_s
     return "uint32_t((" + pad_expr(av, ivl_expr_width(ex), 32, ivl_expr_signed(ex) != 0) + ").to_u64())";
 }
 
+bool expr_has_side_effect(ivl_expr_t ex) {
+    if (!ex) return false;
+    switch (ivl_expr_type(ex)) {
+        case IVL_EX_UFUNC:
+            return true;
+        case IVL_EX_SFUNC: {
+            const char* n = ivl_expr_name(ex);
+            if (std::strcmp(n, "$random") == 0 || std::strcmp(n, "$urandom") == 0 ||
+                std::strcmp(n, "$urandom_range") == 0 || std::strcmp(n, "$dist_uniform") == 0) return true;
+            break;
+        }
+        case IVL_EX_CONCAT:
+            break;
+        case IVL_EX_UNARY: {
+            char op = ivl_expr_opcode(ex);
+            if (op == 'I' || op == 'i' || op == 'D' || op == 'd') return true;
+            return expr_has_side_effect(ivl_expr_oper1(ex));
+        }
+        case IVL_EX_BINARY:
+        case IVL_EX_SELECT:
+            return expr_has_side_effect(ivl_expr_oper1(ex)) || expr_has_side_effect(ivl_expr_oper2(ex));
+        case IVL_EX_TERNARY:
+            return expr_has_side_effect(ivl_expr_oper1(ex)) || expr_has_side_effect(ivl_expr_oper2(ex)) ||
+                   expr_has_side_effect(ivl_expr_oper3(ex));
+        case IVL_EX_SIGNAL:
+            return expr_has_side_effect(ivl_expr_oper1(ex));
+        default:
+            return false;
+    }
+    for (unsigned i = 0; i < ivl_expr_parms(ex); ++i) {
+        if (expr_has_side_effect(ivl_expr_parm(ex, i))) return true;
+    }
+    return false;
+}
+
+// True if one operand has a side effect and another is not a constant: the
+// other one may then observe it (e.g. `n - f(0)` where f modifies n).
+bool needs_ordering(const std::vector<ivl_expr_t>& ops) {
+    unsigned variable = 0;
+    bool effect = false;
+    for (ivl_expr_t e : ops) {
+        if (!e) continue;
+        ivl_expr_type_t t = ivl_expr_type(e);
+        if (t == IVL_EX_NUMBER || t == IVL_EX_ULONG || t == IVL_EX_STRING ||
+            t == IVL_EX_REALNUM || t == IVL_EX_DELAY) continue;
+        ++variable;
+        effect = effect || expr_has_side_effect(e);
+    }
+    return effect && variable >= 2;
+}
+
+std::string Sequence::bind(const std::string& e) {
+    static unsigned next_id = 0;
+    std::string name = "_sq" + std::to_string(next_id++);
+    pre += "auto " + name + " = " + e + "; ";
+    return name;
+}
+
+std::string Sequence::wrap(const std::string& body) const {
+    if (pre.empty()) return body;
+    return "([&]() { " + pre + "return " + body + "; })()";
+}
+
+// Bind the two operands of a binary operator if their order matters. As in
+// vvp, the left one goes first except for > and >=.
+static void order_binary(Sequence& seq, ivl_expr_t ex, std::string& lv, std::string& rv) {
+    if (!needs_ordering({ivl_expr_oper1(ex), ivl_expr_oper2(ex)})) return;
+    char op = ivl_expr_opcode(ex);
+    if (op == '>' || op == 'G') {
+        rv = seq.bind(rv);
+        lv = seq.bind(lv);
+    } else {
+        lv = seq.bind(lv);
+        rv = seq.bind(rv);
+    }
+}
+
+// Emit a user function call, evaluating the arguments left to right.
+static std::string emit_ufunc_call(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_id, int32_t cur_func_scope) {
+    ivl_scope_t def = ivl_expr_def(ex);
+    unsigned np = ivl_expr_parms(ex);
+    std::vector<ivl_expr_t> ops;
+    std::vector<std::string> args;
+    for (unsigned i = 0; i < np; ++i) {
+        ivl_signal_t port = ivl_scope_port(def, i + 1);
+        ivl_expr_t arg = ivl_expr_parm(ex, i);
+        ops.push_back(arg);
+        if (ivl_signal_data_type(port) == IVL_VT_REAL) {
+            args.push_back(emit_expr_real(ir, arg, cur_scope_id, cur_func_scope));
+        } else {
+            std::string av = emit_expr_vec4(ir, arg, cur_scope_id, cur_func_scope);
+            args.push_back(pad_expr(av, ivl_expr_width(arg), ivl_signal_width(port), ivl_expr_signed(arg) != 0));
+        }
+    }
+    Sequence seq;
+    if (needs_ordering(ops)) {
+        for (std::string& a : args) a = seq.bind(a);
+    }
+    std::string call = "fn_S" + std::to_string(ir.scope_id_of(def)) + "(";
+    for (unsigned i = 0; i < np; ++i) call += (i ? ", " : "") + args[i];
+    return seq.wrap(call + ")");
+}
+
 std::string emit_expr_real(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_id, int32_t cur_func_scope) {
     if (!ex) return "0.0";
     ivl_variable_type_t vt = ivl_expr_value(ex);
@@ -201,15 +304,17 @@ std::string emit_expr_real(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
             char op = ivl_expr_opcode(ex);
             std::string l = emit_expr_real(ir, ivl_expr_oper1(ex), cur_scope_id, cur_func_scope);
             std::string r = emit_expr_real(ir, ivl_expr_oper2(ex), cur_scope_id, cur_func_scope);
+            Sequence seq;
+            order_binary(seq, ex, l, r);
             switch (op) {
-                case '+': return "((" + l + ") + (" + r + "))";
-                case '-': return "((" + l + ") - (" + r + "))";
-                case '*': return "((" + l + ") * (" + r + "))";
-                case '/': return "((" + l + ") / (" + r + "))";
-                case '%': return "std::fmod(" + l + ", " + r + ")";
-                case 'p': return "std::pow(" + l + ", " + r + ")";
-                case 'm': return "([&]() -> double { double _l = (" + l + "), _r = (" + r + "); return (_l < _r) ? _l : _r; })()";
-                case 'M': return "([&]() -> double { double _l = (" + l + "), _r = (" + r + "); return (_l > _r) ? _l : _r; })()";
+                case '+': return seq.wrap("((" + l + ") + (" + r + "))");
+                case '-': return seq.wrap("((" + l + ") - (" + r + "))");
+                case '*': return seq.wrap("((" + l + ") * (" + r + "))");
+                case '/': return seq.wrap("((" + l + ") / (" + r + "))");
+                case '%': return seq.wrap("std::fmod(" + l + ", " + r + ")");
+                case 'p': return seq.wrap("std::pow(" + l + ", " + r + ")");
+                case 'm': return seq.wrap("([&]() -> double { double _l = (" + l + "), _r = (" + r + "); return (_l < _r) ? _l : _r; })()");
+                case 'M': return seq.wrap("([&]() -> double { double _l = (" + l + "), _r = (" + r + "); return (_l > _r) ? _l : _r; })()");
                 default: return "0.0";
             }
         }
@@ -246,26 +351,8 @@ std::string emit_expr_real(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
             }
             return "0.0";
         }
-        case IVL_EX_UFUNC: {
-            ivl_scope_t def = ivl_expr_def(ex);
-            int32_t fsid = ir.scope_id_of(def);
-            std::ostringstream oss;
-            oss << "fn_S" << fsid << "(";
-            unsigned np = ivl_expr_parms(ex);
-            for (unsigned i = 0; i < np; ++i) {
-                if (i) oss << ", ";
-                ivl_signal_t port = ivl_scope_port(def, i + 1);
-                ivl_expr_t arg = ivl_expr_parm(ex, i);
-                if (ivl_signal_data_type(port) == IVL_VT_REAL) {
-                    oss << emit_expr_real(ir, arg, cur_scope_id, cur_func_scope);
-                } else {
-                    std::string av = emit_expr_vec4(ir, arg, cur_scope_id, cur_func_scope);
-                    oss << pad_expr(av, ivl_expr_width(arg), ivl_signal_width(port), ivl_expr_signed(arg) != 0);
-                }
-            }
-            oss << ")";
-            return oss.str();
-        }
+        case IVL_EX_UFUNC:
+            return emit_ufunc_call(ir, ex, cur_scope_id, cur_func_scope);
         default:
             return "0.0";
     }
@@ -374,10 +461,15 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
             }
             std::string base_e = emit_expr_vec4(ir, base, cur_scope_id, cur_func_scope);
             bool bsigned = (ivl_expr_signed(base) != 0);
-            return "([&]() -> " + vec4_type(ew) + " { auto _b = " + base_e +
-                   "; return ivl_rt::part_select<" + std::to_string(ew) + ">(" + sub_e +
-                   ", ivl_rt::vec4_to_part_off(_b, " + (bsigned ? "true" : "false") +
-                   "), _b.has_xz()); })()";
+            Sequence seq;
+            if (needs_ordering({sub, base})) {
+                sub_e = seq.bind(sub_e);
+                base_e = seq.bind(base_e);
+            }
+            return seq.wrap("([&]() -> " + vec4_type(ew) + " { auto _b = " + base_e +
+                            "; return ivl_rt::part_select<" + std::to_string(ew) + ">(" + sub_e +
+                            ", ivl_rt::vec4_to_part_off(_b, " + (bsigned ? "true" : "false") +
+                            "), _b.has_xz()); })()");
         }
 
         case IVL_EX_CONCAT: {
@@ -402,13 +494,20 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
             std::vector<std::string> zero_rep_evals;
             std::string acc;
             bool first = true;
+            std::vector<ivl_expr_t> ops;
+            for (unsigned i = 0; i < np; ++i) ops.push_back(ivl_expr_parm(ex, i));
+            bool ordered = needs_ordering(ops);
+            Sequence seq;
             for (unsigned i = 0; i < np; ++i) {
                 ivl_expr_t p = ivl_expr_parm(ex, i);
                 if (ivl_expr_type(p) == IVL_EX_CONCAT && ivl_expr_repeat(p) == 0) {
-                    zero_rep_evals.push_back(emit_expr_vec4(ir, p, cur_scope_id, cur_func_scope));
+                    std::string ze = emit_expr_vec4(ir, p, cur_scope_id, cur_func_scope);
+                    if (ordered) seq.pre += "(void)(" + ze + "); ";
+                    else zero_rep_evals.push_back(ze);
                     continue;
                 }
                 std::string pe = emit_expr_vec4(ir, p, cur_scope_id, cur_func_scope);
+                if (ordered) pe = seq.bind(pe);
                 if (first) {
                     acc = pe;
                     first = false;
@@ -427,7 +526,7 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                 oss << "return " << acc << "; })()";
                 return oss.str();
             }
-            return acc;
+            return seq.wrap(acc);
         }
 
         case IVL_EX_UNARY: {
@@ -501,7 +600,9 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                     case 'G': cmp = ">="; break;
                     default: break;
                 }
-                return "ivl_rt::Vec4<1>::from_u64(uint64_t((" + lv + ") " + cmp + " (" + rv + ")))";
+                Sequence seq;
+                order_binary(seq, ex, lv, rv);
+                return seq.wrap("ivl_rt::Vec4<1>::from_u64(uint64_t((" + lv + ") " + cmp + " (" + rv + ")))");
             }
 
             // Logical && and || with short-circuit
@@ -530,7 +631,9 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
             if (op == 'Q') { // <->
                 std::string lv = emit_expr_vec4(ir, le, cur_scope_id, cur_func_scope);
                 std::string rv = emit_expr_vec4(ir, re, cur_scope_id, cur_func_scope);
-                return "((" + lv + ").red_or().bit_xnor((" + rv + ").red_or()))";
+                Sequence seq;
+                order_binary(seq, ex, lv, rv);
+                return seq.wrap("((" + lv + ").red_or().bit_xnor((" + rv + ").red_or()))");
             }
 
             // Shifts
@@ -543,8 +646,10 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                     return "(" + lv + ")." + fn + "(" + std::to_string(csh) + "ULL, false)";
                 }
                 std::string rv = emit_expr_vec4(ir, re, cur_scope_id, cur_func_scope);
-                return "([&]() { auto _sh = " + rv + "; return (" + lv + ")." + fn +
-                       "(ivl_rt::vec4_to_index(_sh), _sh.has_xz()); })()";
+                Sequence seq;
+                order_binary(seq, ex, lv, rv);
+                return seq.wrap("([&]() { auto _sh = " + rv + "; return (" + lv + ")." + fn +
+                                "(ivl_rt::vec4_to_index(_sh), _sh.has_xz()); })()");
             }
 
             // Comparisons
@@ -567,18 +672,22 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                     case 'L': fn = is_s ? "le_s" : "le_u"; break;
                     case 'G': fn = is_s ? "ge_s" : "ge_u"; break;
                 }
-                return "(" + lv + ")." + fn + "(" + rv + ")";
+                Sequence seq;
+                order_binary(seq, ex, lv, rv);
+                return seq.wrap("(" + lv + ")." + fn + "(" + rv + ")");
             }
 
             // Power
             if (op == 'p') {
                 std::string lv = pad_expr(emit_expr_vec4(ir, le, cur_scope_id, cur_func_scope), ivl_expr_width(le), ew, ivl_expr_signed(le) != 0);
                 std::string rv = emit_expr_vec4(ir, re, cur_scope_id, cur_func_scope);
+                Sequence seq;
+                order_binary(seq, ex, lv, rv);
                 if (ivl_expr_signed(re)) {
-                    return "([&]() { auto _e = " + rv + "; return (" + lv + ").pow_s(_e.to_i64_signed(), _e.has_xz(), " +
-                           (ivl_expr_signed(le) ? "true" : "false") + "); })()";
+                    return seq.wrap("([&]() { auto _e = " + rv + "; return (" + lv + ").pow_s(_e.to_i64_signed(), _e.has_xz(), " +
+                                    (ivl_expr_signed(le) ? "true" : "false") + "); })()");
                 }
-                return "([&]() { auto _e = " + rv + "; return (" + lv + ").pow_u(_e.to_u64(), _e.has_xz()); })()";
+                return seq.wrap("([&]() { auto _e = " + rv + "; return (" + lv + ").pow_u(_e.to_u64(), _e.has_xz()); })()");
             }
 
             // Arithmetic & Bitwise
@@ -605,7 +714,9 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                 case 'X': fn = "bit_xnor"; break;
                 default: break;
             }
-            return "(" + lv + ")." + fn + "(" + rv + ")";
+            Sequence seq;
+            order_binary(seq, ex, lv, rv);
+            return seq.wrap("(" + lv + ")." + fn + "(" + rv + ")");
         }
 
         case IVL_EX_TERNARY: {
@@ -620,28 +731,15 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                    "auto _et = [&]() -> " + vec4_type(ew) + " { return (" + t + "); }; "
                    "auto _ef = [&]() -> " + vec4_type(ew) + " { return (" + f + "); }; "
                    "if (_c.b == 0) return _c.a ? _et() : _ef(); "
-                   "return ivl_rt::mux_blend(_c, _et(), _ef()); })()";
+                   + (needs_ordering({te, fe})
+                          ? "auto _t = _et(), _f = _ef(); return ivl_rt::mux_blend(_c, _t, _f); })()"
+                          : "return ivl_rt::mux_blend(_c, _et(), _ef()); })()");
         }
 
         case IVL_EX_UFUNC: {
             ivl_scope_t def = ivl_expr_def(ex);
-            int32_t fsid = ir.scope_id_of(def);
-            std::ostringstream oss;
-            oss << "fn_S" << fsid << "(";
-            unsigned np = ivl_expr_parms(ex);
-            for (unsigned i = 0; i < np; ++i) {
-                if (i) oss << ", ";
-                ivl_signal_t port = ivl_scope_port(def, i + 1);
-                ivl_expr_t arg = ivl_expr_parm(ex, i);
-                if (ivl_signal_data_type(port) == IVL_VT_REAL) {
-                    oss << emit_expr_real(ir, arg, cur_scope_id, cur_func_scope);
-                } else {
-                    std::string av = emit_expr_vec4(ir, arg, cur_scope_id, cur_func_scope);
-                    oss << pad_expr(av, ivl_expr_width(arg), ivl_signal_width(port), ivl_expr_signed(arg) != 0);
-                }
-            }
-            oss << ")";
-            return pad_expr(oss.str(), ivl_scope_func_width(def), ew, ivl_scope_func_signed(def) != 0);
+            return pad_expr(emit_ufunc_call(ir, ex, cur_scope_id, cur_func_scope),
+                            ivl_scope_func_width(def), ew, ivl_scope_func_signed(def) != 0);
         }
 
         case IVL_EX_SFUNC: {
@@ -694,9 +792,16 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
             if (std::strcmp(name, "$urandom_range") == 0) {
                 if (ivl_expr_parms(ex) >= 1) {
                     std::string a0 = int_arg_expr(ir, ivl_expr_parm(ex, 0), cur_scope_id, cur_func_scope);
-                    std::string a1 = ivl_expr_parms(ex) >= 2
-                        ? int_arg_expr(ir, ivl_expr_parm(ex, 1), cur_scope_id, cur_func_scope) : "0U";
-                    return pad_expr("ivl_rt::Vec4<32>::from_u64(ivl_rt::verilog_urandom_range(" + a0 + ", " + a1 + "))", 32, ew, false);
+                    std::string a1 = "0U";
+                    Sequence seq;
+                    if (ivl_expr_parms(ex) >= 2) {
+                        a1 = int_arg_expr(ir, ivl_expr_parm(ex, 1), cur_scope_id, cur_func_scope);
+                        if (needs_ordering({ivl_expr_parm(ex, 0), ivl_expr_parm(ex, 1)})) {
+                            a0 = seq.bind(a0);
+                            a1 = seq.bind(a1);
+                        }
+                    }
+                    return seq.wrap(pad_expr("ivl_rt::Vec4<32>::from_u64(ivl_rt::verilog_urandom_range(" + a0 + ", " + a1 + "))", 32, ew, false));
                 }
             }
             if (std::strcmp(name, "$dist_uniform") == 0 && ivl_expr_parms(ex) == 3) {
@@ -711,7 +816,10 @@ std::string emit_expr_vec4(const DesignIR& ir, ivl_expr_t ex, int32_t cur_scope_
                     std::string wr = si.is_auto
                         ? ("wt_S" + std::to_string(ir.scopes[si.scope_id].auto_root_id) + "->v_" + std::to_string(sid) + " = " + sv)
                         : ("set_n" + std::to_string(si.nex_id) + "(" + sv + ")");
-                    return "([&]() { int32_t _s = int32_t((" + rd + ").to_u64()); int32_t _st = int32_t(" + a1 + "); int32_t _en = int32_t(" + a2 + "); int32_t _r = ivl_rt::verilog_dist_uniform(&_s, _st, _en); " +
+                    std::string seed = "int32_t _s = int32_t((" + rd + ").to_u64()); ";
+                    std::string bounds = "int32_t _st = int32_t(" + a1 + "); int32_t _en = int32_t(" + a2 + "); ";
+                    bool se = expr_has_side_effect(ivl_expr_parm(ex, 1)) || expr_has_side_effect(ivl_expr_parm(ex, 2));
+                    return "([&]() { " + (se ? bounds + seed : seed + bounds) + "int32_t _r = ivl_rt::verilog_dist_uniform(&_s, _st, _en); " +
                            wr + "; return " + pad_expr("ivl_rt::Vec4<32>::from_u64(uint32_t(_r))", 32, ew, true) + "; })()";
                 }
                 std::string av = emit_expr_vec4(ir, a0, cur_scope_id, cur_func_scope);

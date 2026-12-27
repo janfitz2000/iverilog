@@ -291,6 +291,30 @@ static void emit_lval_write(std::ostringstream& os, const std::string& ind,
     }
 }
 
+// True if vvp hands this system task argument to VPI as a signal handle, which
+// is read at call time, after all other arguments have been evaluated.
+static bool is_vpi_handle_arg(ivl_expr_t p) {
+    if (!p) return false;
+    if (ivl_expr_type(p) == IVL_EX_SIGNAL) {
+        ivl_signal_t sig = ivl_expr_signal(p);
+        ivl_scope_t sc = ivl_signal_scope(sig);
+        if (ivl_scope_type(sc) == IVL_SCT_FUNCTION &&
+            std::strcmp(ivl_signal_basename(sig), ivl_scope_basename(sc)) == 0) return false;
+        if (ivl_expr_signed(p) != ivl_signal_signed(sig)) return false;
+        ivl_expr_t idx = ivl_expr_oper1(p);
+        return !idx || ivl_expr_type(idx) == IVL_EX_NUMBER || is_vpi_handle_arg(idx);
+    }
+    if (ivl_expr_type(p) == IVL_EX_SELECT) {
+        ivl_expr_t sub = ivl_expr_oper1(p);
+        ivl_expr_t base = ivl_expr_oper2(p);
+        if (!base || ivl_expr_signed(p) || ivl_expr_type(sub) != IVL_EX_SIGNAL) return false;
+        ivl_expr_t word = ivl_expr_oper1(sub);
+        if (word) return ivl_expr_type(word) == IVL_EX_NUMBER && ivl_expr_type(base) == IVL_EX_NUMBER;
+        return ivl_expr_type(base) == IVL_EX_NUMBER || is_vpi_handle_arg(base);
+    }
+    return false;
+}
+
 // Emit arguments array + format_display call for $display/$write/$strobe/$monitor
 static void emit_format_call(std::ostringstream& os, const std::string& ind,
                              const DesignIR& ir, ivl_statement_t st,
@@ -342,12 +366,22 @@ static void emit_format_call(std::ostringstream& os, const std::string& ind,
     }
 
     // Evaluate vector arguments into locals so pointers inside FmtArg stay valid
-    std::vector<std::string> arg_inits;
-    arg_inits.reserve(np);
+    std::vector<ivl_expr_t> ops;
+    for (unsigned i = 0; i < np; ++i) ops.push_back(ivl_stmt_parm(st, i));
+    bool ordered = needs_ordering(ops);
+    std::vector<unsigned> eval_order;
     for (unsigned i = 0; i < np; ++i) {
+        if (!ordered || !is_vpi_handle_arg(ops[i])) eval_order.push_back(i);
+    }
+    for (unsigned i = 0; i < np; ++i) {
+        if (ordered && is_vpi_handle_arg(ops[i])) eval_order.push_back(i);
+    }
+
+    std::vector<std::string> arg_inits(np);
+    for (unsigned i : eval_order) {
         ivl_expr_t p = ivl_stmt_parm(st, i);
         if (!p) {
-            arg_inits.push_back("ivl_rt::make_str_arg(\" \")");
+            arg_inits[i] = ("ivl_rt::make_str_arg(\" \")");
             continue;
         }
         if (arg_is_v[i] && ivl_expr_width(p) == 1 && ivl_expr_value(p) != IVL_VT_REAL) {
@@ -417,7 +451,7 @@ static void emit_format_call(std::ostringstream& os, const std::string& ind,
                 }
             }
             if (!s8_expr.empty()) {
-                arg_inits.push_back("ivl_rt::make_strength_arg(" + s8_expr + ")");
+                arg_inits[i] = ("ivl_rt::make_strength_arg(" + s8_expr + ")");
                 continue;
             }
         }
@@ -425,29 +459,34 @@ static void emit_format_call(std::ostringstream& os, const std::string& ind,
             std::string raw = unescape_ivl_string(ivl_expr_string(p));
             std::string s = escape_c_string_len(raw);
             if (raw.find('\0') != std::string::npos) {
-                arg_inits.push_back("ivl_rt::make_str_arg_len(\"" + s + "\", " + std::to_string(raw.size()) + "U)");
+                arg_inits[i] = ("ivl_rt::make_str_arg_len(\"" + s + "\", " + std::to_string(raw.size()) + "U)");
             } else {
-                arg_inits.push_back("ivl_rt::make_str_arg(\"" + s + "\")");
+                arg_inits[i] = ("ivl_rt::make_str_arg(\"" + s + "\")");
             }
         } else if (ivl_expr_type(p) == IVL_EX_SFUNC && std::strcmp(ivl_expr_name(p), "$time") == 0) {
-            arg_inits.push_back("ivl_rt::make_time_arg(ivl_rt::scale_time_u64(" + self_prefix + "sched.now, " +
+            arg_inits[i] = ("ivl_rt::make_time_arg(ivl_rt::scale_time_u64(" + self_prefix + "sched.now, " +
                                 std::to_string(units) + ", " + std::to_string(ir.time_precision) + "))");
         } else if (ivl_expr_type(p) == IVL_EX_SFUNC && std::strcmp(ivl_expr_name(p), "$stime") == 0) {
-            arg_inits.push_back("ivl_rt::make_stime_arg(ivl_rt::scale_time_u64(" + self_prefix + "sched.now, " +
+            arg_inits[i] = ("ivl_rt::make_stime_arg(ivl_rt::scale_time_u64(" + self_prefix + "sched.now, " +
                                 std::to_string(units) + ", " + std::to_string(ir.time_precision) + "))");
         } else if (ivl_expr_type(p) == IVL_EX_SFUNC && std::strcmp(ivl_expr_name(p), "$simtime") == 0) {
-            arg_inits.push_back("ivl_rt::make_time_arg(" + self_prefix + "sched.now)");
+            arg_inits[i] = ("ivl_rt::make_time_arg(" + self_prefix + "sched.now)");
         } else if (ivl_expr_type(p) == IVL_EX_SFUNC && std::strcmp(ivl_expr_name(p), "$realtime") == 0) {
             std::string rv = emit_expr_real(ir, p, cur_scope_id, cur_func_scope);
-            arg_inits.push_back("ivl_rt::make_realtime_arg(" + rv + ")");
+            arg_inits[i] = ("ivl_rt::make_realtime_arg(" + rv + ")");
         } else if (ivl_expr_value(p) == IVL_VT_REAL) {
             std::string rv = emit_expr_real(ir, p, cur_scope_id, cur_func_scope);
-            arg_inits.push_back("ivl_rt::make_real_arg(" + rv + ")");
+            if (ordered) {
+                std::string vname = "_fa" + std::to_string(i);
+                os << ind << "  double " << vname << " = " << rv << ";\n";
+                rv = vname;
+            }
+            arg_inits[i] = ("ivl_rt::make_real_arg(" + rv + ")");
         } else {
             std::string vv = emit_expr_vec4(ir, p, cur_scope_id, cur_func_scope);
             std::string vname = "_fa" + std::to_string(i);
             os << ind << "  auto " << vname << " = " << vv << ";\n";
-            arg_inits.push_back("ivl_rt::make_arg(" + vname + ", " + (ivl_expr_signed(p) ? "true" : "false") + ")");
+            arg_inits[i] = ("ivl_rt::make_arg(" + vname + ", " + (ivl_expr_signed(p) ? "true" : "false") + ")");
         }
     }
     os << ind << "  ivl_rt::FmtArg _fargs[" << np << "] = {\n";
@@ -492,6 +531,9 @@ static void emit_stmt_assign(std::ostringstream& os, const std::string& ind,
 
         os << ind << "{\n";
         std::string idx_v;
+        bool rval_first = si.is_array && op == 0 &&
+                          (expr_has_side_effect(rval) || expr_has_side_effect(ivl_lval_idx(lv)));
+        if (rval_first) os << ind << "  double _rv = " << rv << ";\n";
         if (si.is_array) {
             idx_v = "_ai0";
             os << ind << "  auto " << idx_v << " = " << emit_expr_vec4(ir, ivl_lval_idx(lv), cur_scope_id, cur_func_scope) << ";\n";
@@ -514,6 +556,10 @@ static void emit_stmt_assign(std::ostringstream& os, const std::string& ind,
             } else {
                 cur_v = sig_read_expr(ir, sid, cur_func_scope);
             }
+            if (expr_has_side_effect(rval)) {
+                os << ind << "  double _cur_lv = " << cur_v << ";\n";
+                cur_v = "_cur_lv";
+            }
             if (op == '+') rv = "((" + cur_v + ") + (" + rv + "))";
             else if (op == '-') rv = "((" + cur_v + ") - (" + rv + "))";
             else if (op == '*') rv = "((" + cur_v + ") * (" + rv + "))";
@@ -521,7 +567,7 @@ static void emit_stmt_assign(std::ostringstream& os, const std::string& ind,
             else if (op == '%') rv = "std::fmod(" + cur_v + ", " + rv + ")";
             else if (op == 'p') rv = "std::pow(" + cur_v + ", " + rv + ")";
         }
-        os << ind << "  double _rv = " << rv << ";\n";
+        if (!rval_first) os << ind << "  double _rv = " << rv << ";\n";
         if (check_fin) {
             os << ind << "  if (__builtin_expect(sched.proc_abort, 0)) { ";
             if (fmode == FinishMode::TIER1_RET) os << "st.pc = 0xFFFFFFFFU; return; }\n";
@@ -570,22 +616,34 @@ static void emit_stmt_assign(std::ostringstream& os, const std::string& ind,
     os << ind << "{\n";
     // Pre-evaluate dynamic array indices & dynamic part offsets
     std::vector<std::string> idx_vars(nlvals), off_vars(nlvals);
+    bool idx_effect = false;
     for (unsigned i = 0; i < nlvals; ++i) {
+        ivl_lval_t lv = ivl_stmt_lval(st, i);
+        idx_effect = idx_effect || expr_has_side_effect(ivl_lval_idx(lv)) ||
+                     expr_has_side_effect(ivl_lval_part_off(lv));
+    }
+    // vvp evaluates the r-value before the l-value selects, except for compound
+    // assignments, which read the l-values first, most significant one first.
+    bool rval_first = op == 0 && (idx_effect || expr_has_side_effect(rval));
+    std::ostringstream sel;
+    for (unsigned k = 0; k < nlvals; ++k) {
+        unsigned i = (op != 0 && idx_effect) ? nlvals - 1 - k : k;
         ivl_lval_t lv = ivl_stmt_lval(st, i);
         ivl_expr_t idx_ex = ivl_lval_idx(lv);
         ivl_expr_t off_ex = ivl_lval_part_off(lv);
         if (idx_ex) {
             idx_vars[i] = "_ai" + std::to_string(i);
-            os << ind << "  auto " << idx_vars[i] << " = " << emit_expr_vec4(ir, idx_ex, cur_scope_id, cur_func_scope) << ";\n";
+            sel << ind << "  auto " << idx_vars[i] << " = " << emit_expr_vec4(ir, idx_ex, cur_scope_id, cur_func_scope) << ";\n";
         }
         if (off_ex) {
             uint64_t coff = 0;
             if (ivl_expr_signed(off_ex) || !extract_const_u64(off_ex, coff) || coff >= 65536) {
                 off_vars[i] = "_po" + std::to_string(i);
-                os << ind << "  auto " << off_vars[i] << " = " << emit_expr_vec4(ir, off_ex, cur_scope_id, cur_func_scope) << ";\n";
+                sel << ind << "  auto " << off_vars[i] << " = " << emit_expr_vec4(ir, off_ex, cur_scope_id, cur_func_scope) << ";\n";
             }
         }
     }
+    if (!rval_first) os << sel.str();
 
     if (op != 0) {
         // Build current LHS value (LSB-first concatenation)
@@ -595,6 +653,10 @@ static void emit_stmt_assign(std::ostringstream& os, const std::string& ind,
             lhs_e = "ivl_rt::concat(" + part + ", " + lhs_e + ")";
         }
         bool lsgn = (ivl_stmt_lval_signed(st) != 0);
+        if (op != 'l' && op != 'r' && op != 'R' && expr_has_side_effect(rval)) {
+            os << ind << "  auto _lhs = " << lhs_e << ";\n";
+            lhs_e = "_lhs";
+        }
         if (ivl_expr_value(rval) == IVL_VT_REAL) {
             std::string rv = emit_expr_real(ir, rval, cur_scope_id, cur_func_scope);
             std::string ld = "ivl_rt::vec4_to_real(" + lhs_e + ", " + (lsgn ? "true" : "false") + ")";
@@ -642,6 +704,7 @@ static void emit_stmt_assign(std::ostringstream& os, const std::string& ind,
             os << ind << "  auto _val = " << pad_expr(rv, ivl_expr_width(rval), lw, ivl_expr_signed(rval) != 0) << ";\n";
         }
     }
+    if (rval_first) os << sel.str();
 
     if (check_fin) {
         os << ind << "  if (__builtin_expect(sched.proc_abort, 0)) { ";
@@ -906,6 +969,26 @@ static void emit_stmt_assign_nb(std::ostringstream& os, const std::string& ind,
         if (fmode == FinishMode::TIER1_RET) os << "st.pc = 0xFFFFFFFFU; return; }\n";
         else os << "return; }\n";
     }
+    // For a vector with a computed offset, vvp evaluates a computed delay first.
+    std::ostringstream delay_eval;
+    bool dyn_delay = !is_zero_delay && !extract_const_u64(dex, cdel);
+    if (dyn_delay) {
+        if (ivl_expr_value(dex) == IVL_VT_REAL) {
+            delay_eval << ind << "  double _dr = " << emit_expr_real(ir, dex, cur_scope_id, cur_func_scope) << ";\n";
+            delay_eval << ind << "  uint64_t _d = (_dr <= 0.0 || !std::isfinite(_dr)) ? 0ULL : uint64_t(std::llround(_dr));\n";
+        } else {
+            delay_eval << ind << "  auto _de = " << emit_expr_vec4(ir, dex, cur_scope_id, cur_func_scope) << ";\n";
+            delay_eval << ind << "  uint64_t _d = _de.has_xz() ? 0ULL : _de.to_u64();\n";
+        }
+    }
+    bool delay_first = false;
+    for (unsigned i = 0; i < nlvals; ++i) {
+        ivl_lval_t lv = ivl_stmt_lval(st, i);
+        if (dyn_delay && has_dyn_off[i] && !has_idx[i] &&
+            (expr_has_side_effect(dex) || expr_has_side_effect(ivl_lval_part_off(lv)))) delay_first = true;
+    }
+    if (delay_first) os << delay_eval.str();
+
     for (unsigned i = 0; i < nlvals; ++i) {
         ivl_lval_t lv = ivl_stmt_lval(st, i);
         if (has_idx[i]) {
@@ -928,13 +1011,7 @@ static void emit_stmt_assign_nb(std::ostringstream& os, const std::string& ind,
         os << ind << "  uint32_t _fidx = sched.alloc_nba_fut(&_p, sizeof(_p));\n";
         os << ind << "  sched.schedule_at(" << cdel << "ULL, nba_cb_" << nid << ", _fidx, 1, ivl_rt::REG_NBASSIGN);\n";
     } else {
-        if (ivl_expr_value(dex) == IVL_VT_REAL) {
-            os << ind << "  double _dr = " << emit_expr_real(ir, dex, cur_scope_id, cur_func_scope) << ";\n";
-            os << ind << "  uint64_t _d = (_dr <= 0.0 || !std::isfinite(_dr)) ? 0ULL : uint64_t(std::llround(_dr));\n";
-        } else {
-            os << ind << "  auto _de = " << emit_expr_vec4(ir, dex, cur_scope_id, cur_func_scope) << ";\n";
-            os << ind << "  uint64_t _d = _de.has_xz() ? 0ULL : _de.to_u64();\n";
-        }
+        if (!delay_first) os << delay_eval.str();
         os << ind << "  if (_d == 0) { uint32_t _off = sched.alloc_nba_now(&_p, sizeof(_p)); sched.push_nba(nba_cb_" << nid << ", _off, 0); }\n";
         os << ind << "  else { uint32_t _fidx = sched.alloc_nba_fut(&_p, sizeof(_p)); sched.schedule_at(_d, nba_cb_" << nid << ", _fidx, 1, ivl_rt::REG_NBASSIGN); }\n";
     }
@@ -1084,7 +1161,15 @@ static void emit_stmt_stask(std::ostringstream& os, const std::string& ind,
         if (np >= 4 && ivl_stmt_parm(st, 3)) {
             w_expr = "int((" + emit_expr_vec4(ir, ivl_stmt_parm(st, 3), cur_scope_id, cur_func_scope) + ").to_i64_signed())";
         }
-        os << ind << "ivl_rt::set_timeformat(" << u_expr << ", " << p_expr << ", " << s_expr << ", " << w_expr << ");\n";
+        std::vector<ivl_expr_t> ops;
+        for (unsigned i = 0; i < np; ++i) ops.push_back(ivl_stmt_parm(st, i));
+        Sequence seq;
+        if (needs_ordering(ops)) {
+            u_expr = seq.bind(u_expr);
+            p_expr = seq.bind(p_expr);
+            w_expr = seq.bind(w_expr);
+        }
+        os << ind << "{ " << seq.pre << "ivl_rt::set_timeformat(" << u_expr << ", " << p_expr << ", " << s_expr << ", " << w_expr << "); }\n";
         return;
     }
 
