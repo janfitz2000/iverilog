@@ -42,7 +42,7 @@ const char HELP[] =
 "                [-g1995|-g2001|-g2005|-g2005-sv|-g2009|-g2012|-g2017|-g2023] [-g<feature>]\n"
 "                [-D macro[=defn]] [-I includedir] [-L moduledir]\n"
 "                [-M [mode=]depfile] [-m module]\n"
-"                [-N file] [-o filename] [-p flag=value]\n"
+"                [-N file] [-O<0-3>] [-o filename] [-p flag=value]\n"
 "                [-s topmodule] [-t target] [-T min|typ|max]\n"
 "                [-W class] [-y dir] [-Y suf] [-l file] source_file(s)\n"
 "\n"
@@ -1232,7 +1232,7 @@ int main(int argc, char **argv)
 	}
       }
 
-      while ((opt = getopt(argc, argv, "B:c:D:d:Ef:g:hl:I:iL:M:m:N:o:P:p:RSs:T:t:uvVW:y:Y:")) != EOF) {
+      while ((opt = getopt(argc, argv, "B:c:D:d:Ef:g:hl:I:iL:M:m:N:O:o:P:p:RSs:T:t:uvVW:y:Y:")) != EOF) {
 
 	    switch (opt) {
 		case 'B':
@@ -1319,6 +1319,21 @@ int main(int argc, char **argv)
 
 		case 'N':
 		  npath = optarg;
+		  break;
+
+		case 'O':
+		  if (strcmp(optarg, "0") == 0) {
+			targ = "vvp";
+		  } else if (strcmp(optarg, "1") == 0 ||
+		             strcmp(optarg, "2") == 0 ||
+		             strcmp(optarg, "3") == 0) {
+			targ = "cpp";
+			fprintf(iconfig_file, "flag:OPT=-O%s\n", optarg);
+		  } else {
+			fprintf(stderr, "%s: invalid -O%s argument (expected 0, 1, 2, or 3)\n",
+				argv[0], optarg);
+			return 1;
+		  }
 		  break;
 
 		case 'o':

@@ -1,0 +1,159 @@
+#
+#    This source code is free software; you can redistribute it
+#    and/or modify it in source code form under the terms of the GNU
+#    Library General Public License as published by the Free Software
+#    Foundation; either version 2 of the License, or (at your option)
+#    any later version.
+#
+#    This program is distributed in the hope that it will be useful,
+#    but WITHOUT ANY WARRANTY; without even the implied warranty of
+#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#    GNU Library General Public License for more details.
+#
+#    You should have received a copy of the GNU Library General Public
+#    License along with this program; if not, write to the Free Software
+#    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+#
+SHELL = /bin/sh
+
+suffix = @install_suffix@
+
+prefix = @prefix@
+exec_prefix = @exec_prefix@
+srcdir = @srcdir@
+
+VPATH = $(srcdir)
+
+bindir = @bindir@
+libdir = @libdir@
+includedir = $(prefix)/include
+
+CC = @CC@
+CXX = @CXX@
+AR = @AR@
+RANLIB = @RANLIB@
+INSTALL = @INSTALL@
+INSTALL_PROGRAM = @INSTALL_PROGRAM@
+INSTALL_DATA = @INSTALL_DATA@
+
+ifeq (@srcdir@,.)
+INCLUDE_PATH = -I. -I..
+VPI_SRCDIR = ../vpi
+else
+INCLUDE_PATH = -I. -I.. -I$(srcdir) -I$(srcdir)/..
+VPI_SRCDIR = $(srcdir)/../vpi
+endif
+
+CPPFLAGS = $(INCLUDE_PATH) @CPPFLAGS@ @DEFS@ @PICFLAG@
+CFLAGS = @WARNING_FLAGS@ @WARNING_FLAGS_CC@ @CFLAGS@
+CXXFLAGS = @WARNING_FLAGS@ @WARNING_FLAGS_CXX@ @CXXFLAGS@ -std=c++20
+LDFLAGS = @LDFLAGS@
+
+RT_CPPFLAGS = -I$(srcdir)/runtime -I$(VPI_SRCDIR) -I../vpi -I.. -I$(srcdir)/.. @CPPFLAGS@ @DEFS@
+ifeq (@HAVE_LIBZ@,yes)
+RT_CPPFLAGS += -DIVL_RT_HAVE_FST=1
+endif
+RT_CXXFLAGS = -O2 -I$(srcdir)/runtime -I$(VPI_SRCDIR) -I../vpi @CPPFLAGS@ @DEFS@ -std=c++20
+RT_CFLAGS = -O2 -I$(VPI_SRCDIR) -I../vpi -I.. -I$(srcdir)/.. @CPPFLAGS@ @DEFS@
+ifeq (@HAVE_LIBZ@,yes)
+RT_CXXFLAGS += -DIVL_RT_HAVE_FST=1 -DFST_WRITER_PARALLEL=1
+RT_CFLAGS += -DFST_INCLUDE_CONFIG=1 -DFST_WRITER_PARALLEL=1
+endif
+
+O = tgt_cpp.o design_ir.o cone_opt.o emit_struct.o emit_expr.o emit_proc.o
+
+RT_O = ivl_rt.o
+ifeq (@HAVE_LIBZ@,yes)
+RT_O += fstapi_rt.o lz4_rt.o fastlz_rt.o
+endif
+
+all: dep cpp.tgt cpp.conf cpp-s.conf libivl_rt.a pch_O2/ivl_rt.hpp.gch
+
+check: all
+
+clean:
+	rm -rf *.o dep cpp.tgt cpp.conf cpp-s.conf libivl_rt.a pch_O2
+
+distclean: clean
+	rm -f Makefile config.log
+
+Makefile: $(srcdir)/Makefile.in ../config.status
+	cd ..; ./config.status --file=tgt-cpp/$@
+
+dep:
+	mkdir -p dep
+
+%.o: %.cc | dep
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) @DEPENDENCY_FLAG@ -c $< -o $*.o
+	mv $*.d dep
+
+ivl_rt.o: $(srcdir)/runtime/ivl_rt.cpp $(srcdir)/runtime/ivl_rt.hpp | dep
+	$(CXX) $(RT_CXXFLAGS) -c $(srcdir)/runtime/ivl_rt.cpp -o $@
+
+fstapi_rt.o: $(VPI_SRCDIR)/fstapi.c $(VPI_SRCDIR)/fstapi.h | dep
+	$(CC) $(RT_CFLAGS) -c $(VPI_SRCDIR)/fstapi.c -o $@
+
+lz4_rt.o: $(VPI_SRCDIR)/lz4.c $(VPI_SRCDIR)/lz4.h | dep
+	$(CC) $(RT_CFLAGS) -c $(VPI_SRCDIR)/lz4.c -o $@
+
+fastlz_rt.o: $(VPI_SRCDIR)/fastlz.c $(VPI_SRCDIR)/fastlz.h | dep
+	$(CC) $(RT_CFLAGS) -c $(VPI_SRCDIR)/fastlz.c -o $@
+
+libivl_rt.a: $(RT_O)
+	rm -f $@
+	$(AR) rcs $@ $(RT_O)
+	$(RANLIB) $@
+
+pch_O2/ivl_rt.hpp.gch: $(srcdir)/runtime/ivl_rt.hpp
+	mkdir -p pch_O2
+	cp $(srcdir)/runtime/ivl_rt.hpp pch_O2/ivl_rt.hpp
+	$(firstword $(CXX)) -std=c++20 -O2 -x c++-header pch_O2/ivl_rt.hpp -o $@
+
+ifeq (@WIN32@,yes)
+  TGTLDFLAGS=-L.. -livl
+  TGTDEPLIBS=../libivl.a
+else
+  TGTLDFLAGS=
+  TGTDEPLIBS=
+endif
+
+cpp.tgt: $(O) $(TGTDEPLIBS)
+	$(CXX) @shared@ $(LDFLAGS) -o $@ $(O) $(TGTLDFLAGS)
+
+cpp.conf: $(srcdir)/cpp.conf.in Makefile
+	{ cat $(srcdir)/cpp.conf.in; \
+	  echo 'flag:IVL_CPP_LIBDIR=$(libdir)/ivl$(suffix)'; \
+	  echo 'flag:IVL_CPP_CXX=$(firstword $(CXX))'; \
+	  echo 'flag:IVL_CPP_HAVE_ZLIB=@HAVE_LIBZ@'; } > cpp.conf
+
+cpp-s.conf: $(srcdir)/cpp-s.conf.in Makefile
+	{ cat $(srcdir)/cpp-s.conf.in; \
+	  echo 'flag:IVL_CPP_LIBDIR=$(libdir)/ivl$(suffix)'; \
+	  echo 'flag:IVL_CPP_CXX=$(firstword $(CXX))'; \
+	  echo 'flag:IVL_CPP_HAVE_ZLIB=@HAVE_LIBZ@'; } > cpp-s.conf
+
+install: all installdirs installfiles
+
+installfiles: cpp.tgt cpp.conf cpp-s.conf libivl_rt.a pch_O2/ivl_rt.hpp.gch | installdirs
+	$(INSTALL_PROGRAM) ./cpp.tgt "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp.tgt"
+	$(INSTALL_DATA) ./cpp.conf "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp.conf"
+	$(INSTALL_DATA) ./cpp-s.conf "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp-s.conf"
+	$(INSTALL_DATA) ./libivl_rt.a "$(DESTDIR)$(libdir)/ivl$(suffix)/libivl_rt.a"
+	$(INSTALL_DATA) $(srcdir)/runtime/ivl_rt.hpp "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/ivl_rt.hpp"
+	$(INSTALL_DATA) ./pch_O2/ivl_rt.hpp "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/pch_O2/ivl_rt.hpp"
+	$(INSTALL_DATA) ./pch_O2/ivl_rt.hpp.gch "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/pch_O2/ivl_rt.hpp.gch"
+
+installdirs: $(srcdir)/../mkinstalldirs
+	$(srcdir)/../mkinstalldirs "$(DESTDIR)$(libdir)/ivl$(suffix)"
+	$(srcdir)/../mkinstalldirs "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/pch_O2"
+
+uninstall:
+	rm -f "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp.tgt" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp.conf" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp-s.conf" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/libivl_rt.a" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/ivl_rt.hpp" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/pch_O2/ivl_rt.hpp" \
+	      "$(DESTDIR)$(libdir)/ivl$(suffix)/cpp_rt/pch_O2/ivl_rt.hpp.gch"
+
+-include $(patsubst %.o, dep/%.d, $(O))

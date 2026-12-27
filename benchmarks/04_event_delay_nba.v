@@ -35,7 +35,7 @@ module event_worker #(parameter ID = 0) (
             r1 <= r0 ^ r2;
             r2 <= {r1[6:0], r1[7]} + r3;
             r3 <= inertial_w ^ r2;
-            out_bus <= r3 ^ r1;
+            out_bus <= r3 ^ r1 ^ ((ID == 47) ? 8'h3c : 8'h00);
             if (r0[1:0] == 2'b00)
                 -> ev_ping;
         end
@@ -59,7 +59,7 @@ module tb;
     always #3 clk = ~clk;
 
     wire [7:0] ring [0:48];
-    assign ring[0] = ring[48] ^ 8'h3c;
+    assign ring[0] = ring[48];
 
     genvar g;
     generate

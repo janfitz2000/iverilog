@@ -154,26 +154,138 @@ def gen_testbench(seed, dump_path):
     return "\n".join(lines) + "\n"
 
 
+def _strip_vcd_range(ref_tokens):
+    """Normalize VCD $var reference tokens (e.g. ['a', '[7:0]'] or ['a[7:0]']) to base signal name."""
+    if not ref_tokens:
+        return ""
+    if (
+        len(ref_tokens) >= 2
+        and ref_tokens[-1].startswith("[")
+        and ref_tokens[-1].endswith("]")
+        and ":" in ref_tokens[-1]
+    ):
+        name = "".join(ref_tokens[:-1])
+    else:
+        name = "".join(ref_tokens)
+    if name.endswith("]"):
+        lbr = name.rfind("[")
+        if lbr != -1 and ":" in name[lbr:]:
+            name = name[:lbr]
+    return name
+
+
+def _normalize_vcd_bits(bits, width):
+    """Normalize a VCD scalar/vector bitstring to lowercase `width` bits per IEEE 1364 left-extension."""
+    s = bits.lower()
+    if len(s) == width:
+        return s
+    if len(s) > width:
+        return s[-width:]
+    pad = s[0] if s and s[0] in ("x", "z") else "0"
+    return (pad * (width - len(s))) + s
+
+
 def canonicalize_vcd(path):
-    """Extract canonical (timestamp, id, value) sequence ignoring $date/$version headers."""
-    events = []
+    """Parse VCD header ($scope/$var/$upscope) and return canonical
+    [(timestamp, ((hier_name, normalized_val), ...)), ...] independent of
+    VCD short-ID assignment or within-timestamp emission order.
+    """
+    scope_stack = []
+    # short_id -> list of (hier_name, width) to handle aliased VCD IDs
+    id_map = {}
+    header_tokens = []
     in_body = False
-    cur_time = "0"
+    in_comment = False
+
+    events = []
+    cur_time = 0
+    cur_changes = {}
+    last_val = {}
+
+    def flush_time():
+        if not cur_changes:
+            return
+        emitted = []
+        for hname, val in cur_changes.items():
+            if last_val.get(hname) != val:
+                last_val[hname] = val
+                emitted.append((hname, val))
+        cur_changes.clear()
+        if emitted:
+            emitted.sort()
+            events.append((cur_time, tuple(emitted)))
+
     with open(path, "r") as f:
         for raw in f:
             line = raw.strip()
             if not line:
                 continue
             if not in_body:
-                if line == "$enddefinitions $end":
-                    in_body = True
+                for tok in line.split():
+                    if tok == "$end":
+                        if header_tokens:
+                            cmd = header_tokens[0]
+                            if cmd == "$scope" and len(header_tokens) >= 3:
+                                scope_stack.append(header_tokens[2])
+                            elif cmd == "$upscope":
+                                if scope_stack:
+                                    scope_stack.pop()
+                            elif cmd == "$var" and len(header_tokens) >= 5:
+                                width = int(header_tokens[2])
+                                short_id = header_tokens[3]
+                                ref = _strip_vcd_range(header_tokens[4:])
+                                hier_name = ".".join(scope_stack + [ref]) if scope_stack else ref
+                                id_map.setdefault(short_id, []).append((hier_name, width))
+                            elif cmd == "$enddefinitions":
+                                in_body = True
+                            header_tokens = []
+                    else:
+                        header_tokens.append(tok)
                 continue
+
+            if in_comment:
+                if "$end" in line.split():
+                    in_comment = False
+                continue
+
             if line.startswith("#"):
-                cur_time = line[1:]
-            elif line.startswith("$"):
+                new_time = int(line[1:])
+                if new_time != cur_time:
+                    flush_time()
+                    cur_time = new_time
                 continue
-            else:
-                events.append((cur_time, line))
+
+            if line.startswith("$"):
+                if line.startswith("$comment") and "$end" not in line.split():
+                    in_comment = True
+                continue
+
+            c0 = line[0]
+            if c0 in ("b", "B"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    bits = parts[0][1:]
+                    short_id = parts[1]
+                    for hier_name, width in id_map.get(short_id, ()):
+                        cur_changes[hier_name] = _normalize_vcd_bits(bits, width)
+            elif c0 in ("r", "R"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    rval = parts[0][1:]
+                    short_id = parts[1]
+                    try:
+                        norm = f"r{float(rval):.16g}"
+                    except ValueError:
+                        norm = "r" + rval.lower()
+                    for hier_name, _width in id_map.get(short_id, ()):
+                        cur_changes[hier_name] = norm
+            elif c0 in ("0", "1", "x", "X", "z", "Z"):
+                bit = c0.lower()
+                short_id = line[1:].strip()
+                for hier_name, width in id_map.get(short_id, ()):
+                    cur_changes[hier_name] = _normalize_vcd_bits(bit, width)
+
+    flush_time()
     return events
 
 
@@ -184,13 +296,29 @@ def filter_stdout(text):
     ) + "\n"
 
 
-def run_one(prefix, src_path, vcd_path, fst_path, tmpdir):
+def run_one(prefix, src_path, vcd_path, fst_path, tmpdir, mode="vvp"):
     ivl = os.path.join(prefix, "bin", "iverilog")
     vvp = os.path.join(prefix, "bin", "vvp")
     lib_dir = os.path.join(prefix, "lib", "ivl")
-    vvp_out = os.path.join(tmpdir, "sim.vvp")
-    subprocess.run([ivl, "-B", lib_dir, "-o", vvp_out, src_path], check=True, capture_output=True, text=True)
-    res_vcd = subprocess.run([vvp, "-M-", "-M", lib_dir, vvp_out], check=True, capture_output=True, text=True)
+
+    if mode == "cpp":
+        bin_out = os.path.join(tmpdir, "sim_cpp")
+        subprocess.run(
+            [ivl, "-B", lib_dir, "-t", "cpp", "-o", bin_out, src_path],
+            check=True, capture_output=True, text=True,
+        )
+        res_vcd = subprocess.run([bin_out], check=True, capture_output=True, text=True)
+    else:
+        vvp_out = os.path.join(tmpdir, "sim.vvp")
+        subprocess.run(
+            [ivl, "-B", lib_dir, "-o", vvp_out, src_path],
+            check=True, capture_output=True, text=True,
+        )
+        res_vcd = subprocess.run(
+            [vvp, "-M-", "-M", lib_dir, vvp_out],
+            check=True, capture_output=True, text=True,
+        )
+
     vcd_events = canonicalize_vcd(vcd_path)
     out_vcd = filter_stdout(res_vcd.stdout)
 
@@ -198,14 +326,30 @@ def run_one(prefix, src_path, vcd_path, fst_path, tmpdir):
     src_fst = src_path + ".fst.v"
     with open(src_path, "r") as fin, open(src_fst, "w") as fout:
         fout.write(fin.read().replace(vcd_path, fst_path))
-    vvp_fst = os.path.join(tmpdir, "sim_fst.vvp")
-    subprocess.run([ivl, "-B", lib_dir, "-o", vvp_fst, src_fst], check=True, capture_output=True, text=True)
-    res_fst = subprocess.run([vvp, "-M-", "-M", lib_dir, vvp_fst, "-fst"], check=True, capture_output=True, text=True)
+
+    if mode == "cpp":
+        bin_fst = os.path.join(tmpdir, "sim_fst_cpp")
+        subprocess.run(
+            [ivl, "-B", lib_dir, "-t", "cpp", "-o", bin_fst, src_fst],
+            check=True, capture_output=True, text=True,
+        )
+        res_fst = subprocess.run([bin_fst, "-fst"], check=True, capture_output=True, text=True)
+    else:
+        vvp_fst = os.path.join(tmpdir, "sim_fst.vvp")
+        subprocess.run(
+            [ivl, "-B", lib_dir, "-o", vvp_fst, src_fst],
+            check=True, capture_output=True, text=True,
+        )
+        res_fst = subprocess.run(
+            [vvp, "-M-", "-M", lib_dir, vvp_fst, "-fst"],
+            check=True, capture_output=True, text=True,
+        )
+
     out_fst = filter_stdout(res_fst.stdout)
     if out_fst != out_vcd:
-        raise RuntimeError(f"FST stdout differed from VCD stdout under {prefix}")
+        raise RuntimeError(f"FST stdout differed from VCD stdout under {prefix} (mode={mode})")
     if not os.path.exists(fst_path) or os.path.getsize(fst_path) == 0:
-        raise RuntimeError(f"FST file missing or empty under {prefix}")
+        raise RuntimeError(f"FST file missing or empty under {prefix} (mode={mode})")
 
     return out_vcd, vcd_events
 
@@ -214,6 +358,12 @@ def main():
     ap = argparse.ArgumentParser(description="Differential equivalence fuzzer for Icarus Verilog")
     ap.add_argument("--baseline", required=True, help="Baseline install prefix")
     ap.add_argument("--candidate", required=True, help="Candidate install prefix")
+    ap.add_argument(
+        "--candidate-mode",
+        choices=("vvp", "cpp"),
+        default="vvp",
+        help="Candidate execution mode (default: vvp)",
+    )
     ap.add_argument("--seeds", type=int, default=200, help="Number of random seeds to test")
     ap.add_argument("--start-seed", type=int, default=1, help="First seed number")
     args = ap.parse_args()
@@ -238,18 +388,30 @@ def main():
             with open(cand_src, "w") as f:
                 f.write(gen_testbench(seed, cand_vcd))
 
-            b_out, b_vcd = run_one(args.baseline, base_src, base_vcd, base_fst, base_dir)
-            c_out, c_vcd = run_one(args.candidate, cand_src, cand_vcd, cand_fst, cand_dir)
+            b_out, b_vcd = run_one(args.baseline, base_src, base_vcd, base_fst, base_dir, mode="vvp")
+            c_out, c_vcd = run_one(
+                args.candidate, cand_src, cand_vcd, cand_fst, cand_dir, mode=args.candidate_mode
+            )
 
             if b_out != c_out:
                 print(f"[FAIL] seed={seed}: stdout mismatch!", file=sys.stderr)
                 sys.exit(1)
             if b_vcd != c_vcd:
-                print(f"[FAIL] seed={seed}: VCD trace mismatch (base={len(b_vcd)} vs cand={len(c_vcd)})!", file=sys.stderr)
+                print(
+                    f"[FAIL] seed={seed}: VCD trace mismatch (base={len(b_vcd)} vs cand={len(c_vcd)})!",
+                    file=sys.stderr,
+                )
+                for idx, (be, ce) in enumerate(zip(b_vcd, c_vcd)):
+                    if be != ce:
+                        print(f"  first diff at idx={idx}: base={be} vs cand={ce}", file=sys.stderr)
+                        break
                 sys.exit(1)
             passed += 1
 
-    print(f"[PASS] Differential equivalence fuzzer: {passed}/{args.seeds} seeds matched (stdout + canonical VCD + FST).")
+    print(
+        f"[PASS] Differential equivalence fuzzer (candidate-mode={args.candidate_mode}): "
+        f"{passed}/{args.seeds} seeds matched (stdout + canonical VCD + FST)."
+    )
 
 
 if __name__ == "__main__":

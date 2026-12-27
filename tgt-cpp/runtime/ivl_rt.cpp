@@ -1,0 +1,1672 @@
+#include "ivl_rt.hpp"
+
+#include <array>
+#include <ctime>
+#include <cctype>
+
+#ifdef IVL_RT_HAVE_FST
+extern "C" {
+#include "fstapi.h"
+}
+#endif
+
+namespace ivl_rt {
+
+// ---------------------------------------------------------------------------
+// 8-level drive strength resolution LUT (exact port of vvp/vvp_net.cc)
+// ---------------------------------------------------------------------------
+uint8_t g_resolve_lut[256][256];
+static bool g_resolve_lut_ready = false;
+
+static inline bool scalar_unambig(uint8_t v) noexcept {
+    return ((v & 0x0f) == ((v >> 4) & 0x0f));
+}
+static inline int scalar_stren1(uint8_t v) noexcept { return (v >> 4) & 7; }
+static inline int scalar_stren0(uint8_t v) noexcept { return v & 7; }
+
+static uint8_t resolve_scalar8_exact(uint8_t a, uint8_t b) noexcept {
+    if ((a & 0x77) == 0) return b;
+    if ((b & 0x77) == 0) return a;
+    if (a == b) return a;
+
+    if (scalar_unambig(a) && scalar_unambig(b)) {
+        if ((b & 0x07) > (a & 0x07)) return b;
+        if ((b & 0x77) == (a & 0x77)) return uint8_t((a & 0x77) | 0x80);
+        return a;
+    }
+
+    if (scalar_unambig(a)) {
+        uint8_t res = 0;
+        res |= ((a & 0x70) > (b & 0x70)) ? (a & 0xf0) : (b & 0xf0);
+        res |= ((a & 0x07) > (b & 0x07)) ? (a & 0x0f) : (b & 0x0f);
+        return res;
+    }
+    if (scalar_unambig(b)) {
+        uint8_t res = 0;
+        res |= ((b & 0x70) > (a & 0x70)) ? (b & 0xf0) : (a & 0xf0);
+        res |= ((b & 0x07) > (a & 0x07)) ? (b & 0x0f) : (a & 0x0f);
+        return res;
+    }
+
+    int sv1a = (a & 0x80) ? scalar_stren1(a) : -scalar_stren1(a);
+    int sv0a = (a & 0x08) ? scalar_stren0(a) : -scalar_stren0(a);
+    int sv1b = (b & 0x80) ? scalar_stren1(b) : -scalar_stren1(b);
+    int sv0b = (b & 0x08) ? scalar_stren0(b) : -scalar_stren0(b);
+
+    int sv1 = sv1a;
+    int sv0 = sv0a;
+    if (sv0a > sv1) sv1 = sv0a;
+    if (sv1b > sv1) sv1 = sv1b;
+    if (sv0b > sv1) sv1 = sv0b;
+
+    if (sv1a < sv0) sv0 = sv1a;
+    if (sv1b < sv0) sv0 = sv1b;
+    if (sv0b < sv0) sv0 = sv0b;
+
+    unsigned tmp = 0;
+    if (sv1 > 0) {
+        tmp |= 0x80U | (unsigned(sv1) << 4);
+    } else {
+        tmp |= (a & b) & 0x80U;
+        tmp |= unsigned(-sv1) << 4;
+    }
+    if (sv0 > 0) {
+        tmp |= 0x08U | unsigned(sv0);
+    } else {
+        tmp |= unsigned(-sv0);
+    }
+
+    uint8_t res = uint8_t(tmp);
+    if ((res & 0x77) == 0) res = 0;
+    return res;
+}
+
+void init_resolve_lut() noexcept {
+    if (g_resolve_lut_ready) return;
+    for (unsigned a = 0; a < 256; ++a) {
+        for (unsigned b = 0; b < 256; ++b) {
+            g_resolve_lut[a][b] = resolve_scalar8_exact(uint8_t(a), uint8_t(b));
+        }
+    }
+    g_resolve_lut_ready = true;
+}
+
+// ---------------------------------------------------------------------------
+// Stratified IEEE 1364-2005 Scheduler + 65536-Slot 2-Level Bitmap Timing Wheel
+// ---------------------------------------------------------------------------
+Scheduler::Scheduler() {
+    init_resolve_lut();
+    l0 = static_cast<WheelSlot*>(std::malloc(size_t(WHEEL_SIZE) * sizeof(WheelSlot)));
+    if (!l0) std::abort();
+    for (uint32_t i = 0; i < WHEEL_SIZE; ++i) {
+        l0[i].head = NIL;
+        l0[i].tail = NIL;
+    }
+    nodes_cap = 4096;
+    nodes = static_cast<WheelNode*>(std::malloc(size_t(nodes_cap) * sizeof(WheelNode)));
+    if (!nodes) std::abort();
+    nba_now_cap = 4096;
+    nba_now_data = static_cast<uint8_t*>(std::malloc(nba_now_cap));
+    if (!nba_now_data) std::abort();
+    active_q.reserve(256);
+    inactive_q.reserve(64);
+    nba_q.reserve(256);
+    rosync_q.reserve(64);
+}
+
+Scheduler::~Scheduler() {
+    std::free(nba_now_data);
+    std::free(nodes);
+    std::free(l0);
+}
+
+__attribute__((noinline, cold)) void Scheduler::grow_nodes() noexcept {
+    uint32_t ncap = nodes_cap ? (nodes_cap * 2U) : 4096U;
+    WheelNode* nn = static_cast<WheelNode*>(std::realloc(nodes, size_t(ncap) * sizeof(WheelNode)));
+    if (!nn) std::abort();
+    nodes = nn;
+    nodes_cap = ncap;
+}
+
+__attribute__((noinline, cold)) void Scheduler::grow_nba_now(size_t need) noexcept {
+    size_t ncap = nba_now_cap ? (nba_now_cap * 2U) : 4096U;
+    while (ncap < need) ncap *= 2U;
+    uint8_t* nd = static_cast<uint8_t*>(std::realloc(nba_now_data, ncap));
+    if (!nd) std::abort();
+    nba_now_data = nd;
+    nba_now_cap = ncap;
+}
+
+uint32_t Scheduler::alloc_nba_fut(const void* src, size_t nbytes) {
+    uint32_t idx;
+    if (nba_fut_free != NIL) {
+        idx = nba_fut_free;
+        nba_fut_free = nba_fut_pool[idx].next_free;
+    } else {
+        idx = uint32_t(nba_fut_pool.size());
+        nba_fut_pool.emplace_back();
+    }
+    nba_fut_pool[idx].data.resize(nbytes);
+    if (nbytes > 0) std::memcpy(nba_fut_pool[idx].data.data(), src, nbytes);
+    return idx;
+}
+
+__attribute__((noinline, cold))
+void Scheduler::schedule_overflow(uint64_t target, EventFn fn, uint32_t id, uint32_t aux, uint8_t region) {
+    overflow.push_back({target, ovf_seq++, {fn, id, aux}, region});
+    std::push_heap(overflow.begin(), overflow.end(), std::greater<OverflowEntry>{});
+}
+
+bool Scheduler::advance_time() {
+    bool has_l0 = (l0_count > 0);
+    bool has_ovf = !overflow.empty();
+    if (!has_l0 && !has_ovf) return false;
+
+    uint64_t t_l0 = ~0ULL;
+    uint32_t l0_slot = 0;
+    if (has_l0) {
+        l0_slot = find_next_l0_slot();
+        t_l0 = nodes[l0[l0_slot].head].time;
+    }
+
+    uint64_t t_ovf = has_ovf ? overflow.front().time : ~0ULL;
+    uint64_t next_t = (t_l0 <= t_ovf) ? t_l0 : t_ovf;
+    now = next_t;
+
+    auto dispatch = [&](const SchedItem& item, uint8_t region) {
+        if (region == REG_ACTIVE) active_q.push(item);
+        else if (region == REG_NBASSIGN) nba_q.push({item.fn, nullptr, item.id, item.aux, 0, 0});
+        else if (region == REG_INACTIVE) inactive_q.push(item);
+        else rosync_q.push(item);
+    };
+
+    bool take_l0 = (has_l0 && t_l0 == next_t);
+    bool take_ovf = (has_ovf && t_ovf == next_t);
+
+    if (take_l0 && !take_ovf) {
+        WheelSlot& ws = l0[l0_slot];
+        uint32_t cur = ws.head;
+        ws.head = ws.tail = NIL;
+        clear_l0_slot_bit(l0_slot);
+        while (cur != NIL) {
+            WheelNode nd = nodes[cur];
+            nodes[cur].next = free_node;
+            free_node = cur;
+            l0_count -= 1;
+            dispatch(nd.item, nd.region);
+            cur = nd.next;
+        }
+    } else if (!take_l0 && take_ovf) {
+        while (!overflow.empty() && overflow.front().time == next_t) {
+            std::pop_heap(overflow.begin(), overflow.end(), std::greater<OverflowEntry>{});
+            OverflowEntry ov = overflow.back();
+            overflow.pop_back();
+            dispatch(ov.item, ov.region);
+        }
+    } else if (take_l0 && take_ovf) {
+        WheelSlot& ws = l0[l0_slot];
+        uint32_t cur = ws.head;
+        ws.head = ws.tail = NIL;
+        clear_l0_slot_bit(l0_slot);
+        while (cur != NIL || (!overflow.empty() && overflow.front().time == next_t)) {
+            bool use_l0 = (cur != NIL) &&
+                          (overflow.empty() || overflow.front().time != next_t ||
+                           nodes[cur].seq < overflow.front().seq);
+            if (use_l0) {
+                WheelNode nd = nodes[cur];
+                nodes[cur].next = free_node;
+                free_node = cur;
+                l0_count -= 1;
+                dispatch(nd.item, nd.region);
+                cur = nd.next;
+            } else {
+                std::pop_heap(overflow.begin(), overflow.end(), std::greater<OverflowEntry>{});
+                OverflowEntry ov = overflow.back();
+                overflow.pop_back();
+                dispatch(ov.item, ov.region);
+            }
+        }
+    }
+
+    return true;
+}
+
+void Scheduler::run(void* sim) {
+    // 1. Drain start_q (time-0 _ivl_schedule_init initializers)
+    while (!start_q.empty()) {
+        SchedItem it = start_q.pop_val();
+        it.fn(sim, it.id, it.aux);
+    }
+
+    // 2. Main stratified event loop
+    for (;;) {
+        // Drain active / inactive / nbassign regions at current timestamp `now`
+        while (!finish_req) {
+            if (!active_q.empty()) {
+                SchedItem it = active_q.pop_val();
+                it.fn(sim, it.id, it.aux);
+                continue;
+            }
+            if (!inactive_q.empty()) {
+                // Move all pending inactive items into active_q in FIFO order
+                while (!inactive_q.empty()) {
+                    active_q.push(inactive_q.pop_val());
+                }
+                continue;
+            }
+            if (!nba_q.empty()) {
+                // Drain current NBA batch by saved count (safe against mid-batch compaction)
+                uint32_t count = nba_q.size();
+                while (count-- && !finish_req) {
+                    NbaItem it = nba_q.pop_val();
+                    if (it.fn64) it.fn64(sim, it.id, it.a, it.b);
+                    else it.fn(sim, it.id, it.aux);
+                }
+                if (nba_q.empty()) {
+                    nba_now_len = 0;
+                }
+                continue;
+            }
+            break;
+        }
+
+        if (finish_req) break;
+
+        // 3. Read-Only Sync / Postponed region ($strobe, $monitor, waveform flush)
+        while (!rosync_q.empty()) {
+            SchedItem it = rosync_q.pop_val();
+            it.fn(sim, it.id, it.aux);
+        }
+        if (monitor_hook) monitor_hook(sim);
+        if (postponed_hook) postponed_hook(sim, now);
+
+        if (finish_req) break;
+
+        // 4. Advance to next scheduled simulation timestamp (inline L0-only fast path)
+        if (__builtin_expect(overflow.empty(), 1)) {
+            if (l0_count == 0) break;
+            uint32_t l0_slot = find_next_l0_slot();
+            WheelSlot& ws = l0[l0_slot];
+            uint32_t cur = ws.head;
+            now = nodes[cur].time;
+            ws.head = ws.tail = NIL;
+            clear_l0_slot_bit(l0_slot);
+            while (cur != NIL) {
+                WheelNode nd = nodes[cur];
+                nodes[cur].next = free_node;
+                free_node = cur;
+                l0_count -= 1;
+                if (nd.region == REG_ACTIVE) active_q.push(nd.item);
+                else if (nd.region == REG_NBASSIGN) nba_q.push({nd.item.fn, nullptr, nd.item.id, nd.item.aux, 0, 0});
+                else if (nd.region == REG_INACTIVE) inactive_q.push(nd.item);
+                else rosync_q.push(nd.item);
+                cur = nd.next;
+            }
+        } else {
+            if (!advance_time()) break;
+        }
+    }
+
+    if (final_hook) final_hook(sim);
+}
+
+// ---------------------------------------------------------------------------
+// Data-Driven 1-Bit Delayed Gate Engine (FastGate1Engine)
+// ---------------------------------------------------------------------------
+static constexpr uint8_t kBuf4Lut[4] = { BIT4_0, BIT4_1, BIT4_X, BIT4_X };
+static constexpr uint8_t kNot4Lut[4] = { BIT4_1, BIT4_0, BIT4_X, BIT4_X };
+static constexpr uint8_t kAnd4Lut[4][4] = {
+    { BIT4_0, BIT4_0, BIT4_0, BIT4_0 },
+    { BIT4_0, BIT4_1, BIT4_X, BIT4_X },
+    { BIT4_0, BIT4_X, BIT4_X, BIT4_X },
+    { BIT4_0, BIT4_X, BIT4_X, BIT4_X },
+};
+static constexpr uint8_t kOr4Lut[4][4] = {
+    { BIT4_0, BIT4_1, BIT4_X, BIT4_X },
+    { BIT4_1, BIT4_1, BIT4_1, BIT4_1 },
+    { BIT4_X, BIT4_1, BIT4_X, BIT4_X },
+    { BIT4_X, BIT4_1, BIT4_X, BIT4_X },
+};
+static constexpr uint8_t kXor4Lut[4][4] = {
+    { BIT4_0, BIT4_1, BIT4_X, BIT4_X },
+    { BIT4_1, BIT4_0, BIT4_X, BIT4_X },
+    { BIT4_X, BIT4_X, BIT4_X, BIT4_X },
+    { BIT4_X, BIT4_X, BIT4_X, BIT4_X },
+};
+static constexpr uint8_t kWand4Lut[4][4] = {
+    { BIT4_0, BIT4_0, BIT4_0, BIT4_0 },
+    { BIT4_0, BIT4_1, BIT4_1, BIT4_X },
+    { BIT4_0, BIT4_1, BIT4_Z, BIT4_X },
+    { BIT4_0, BIT4_X, BIT4_X, BIT4_X },
+};
+static constexpr uint8_t kWor4Lut[4][4] = {
+    { BIT4_0, BIT4_1, BIT4_0, BIT4_X },
+    { BIT4_1, BIT4_1, BIT4_1, BIT4_1 },
+    { BIT4_0, BIT4_1, BIT4_Z, BIT4_X },
+    { BIT4_X, BIT4_1, BIT4_X, BIT4_X },
+};
+
+static inline uint8_t fg1_read_in(const uint8_t* b1, uint32_t idx) noexcept {
+    if (__builtin_expect(idx >= FG1_CONST_0, 0)) {
+        return uint8_t(idx - FG1_CONST_0);
+    }
+    return b1[idx];
+}
+
+static inline uint8_t fg1_eval_gate_val(const Gate1Desc& g, const uint8_t* b1) noexcept {
+    uint8_t i0 = fg1_read_in(b1, g.in[0]);
+    uint8_t v = BIT4_X;
+    switch (g.op) {
+        case Gate1Op::BUF:
+            v = kBuf4Lut[i0];
+            break;
+        case Gate1Op::BUFZ:
+            v = i0;
+            break;
+        case Gate1Op::NOT:
+            v = kNot4Lut[i0];
+            break;
+        case Gate1Op::AND: {
+            v = kBuf4Lut[i0];
+            for (uint8_t k = 1; k < g.n_in; ++k) v = kAnd4Lut[v][fg1_read_in(b1, g.in[k])];
+            break;
+        }
+        case Gate1Op::NAND: {
+            v = kBuf4Lut[i0];
+            for (uint8_t k = 1; k < g.n_in; ++k) v = kAnd4Lut[v][fg1_read_in(b1, g.in[k])];
+            v = kNot4Lut[v];
+            break;
+        }
+        case Gate1Op::OR: {
+            v = kBuf4Lut[i0];
+            for (uint8_t k = 1; k < g.n_in; ++k) v = kOr4Lut[v][fg1_read_in(b1, g.in[k])];
+            break;
+        }
+        case Gate1Op::NOR: {
+            v = kBuf4Lut[i0];
+            for (uint8_t k = 1; k < g.n_in; ++k) v = kOr4Lut[v][fg1_read_in(b1, g.in[k])];
+            v = kNot4Lut[v];
+            break;
+        }
+        case Gate1Op::XOR: {
+            v = kBuf4Lut[i0];
+            for (uint8_t k = 1; k < g.n_in; ++k) v = kXor4Lut[v][fg1_read_in(b1, g.in[k])];
+            break;
+        }
+        case Gate1Op::XNOR: {
+            v = kBuf4Lut[i0];
+            for (uint8_t k = 1; k < g.n_in; ++k) v = kXor4Lut[v][fg1_read_in(b1, g.in[k])];
+            v = kNot4Lut[v];
+            break;
+        }
+        case Gate1Op::BUFIF0:
+        case Gate1Op::BUFIF1:
+        case Gate1Op::NOTIF0:
+        case Gate1Op::NOTIF1: {
+            uint8_t en = fg1_read_in(b1, g.in[1]);
+            bool en_inv = (g.op == Gate1Op::BUFIF0 || g.op == Gate1Op::NOTIF0);
+            bool out_inv = (g.op == Gate1Op::NOTIF0 || g.op == Gate1Op::NOTIF1);
+            uint8_t s0 = g.is_strength ? g.str0 : 6;
+            uint8_t s1 = g.is_strength ? g.str1 : 6;
+            uint8_t s8 = bufif_scalar8(i0, en, en_inv, out_inv, s0, s1);
+            return g.is_strength ? s8 : scalar8_to_bit4(s8);
+        }
+    }
+    return g.is_strength ? make_scalar8(v, g.str0, g.str1) : v;
+}
+
+static inline uint8_t fg1_resolve_val(const Resolv1Desc& r, const uint8_t* drv_s8) noexcept {
+    const uint8_t* dp = drv_s8 + r.drv_off;
+    uint16_t cnt = r.drv_cnt;
+    if (r.is_wired == 0) {
+        uint8_t acc = 0x00;
+        for (uint16_t k = 0; k < cnt; ++k) {
+            acc = resolve_scalar8(acc, dp[k]);
+        }
+        if ((acc & 0x77) == 0) acc = r.hiz_default;
+        return scalar8_to_bit4(acc);
+    } else if (r.is_wired == 1) {
+        uint8_t acc = BIT4_Z;
+        for (uint16_t k = 0; k < cnt; ++k) {
+            acc = kWand4Lut[acc][dp[k]];
+        }
+        return acc;
+    } else {
+        uint8_t acc = BIT4_Z;
+        for (uint16_t k = 0; k < cnt; ++k) {
+            acc = kWor4Lut[acc][dp[k]];
+        }
+        return acc;
+    }
+}
+
+void FastGate1Engine::init(const Gate1Desc* g, uint32_t ng,
+                           const Resolv1Desc* r, uint32_t nr, uint32_t total_drv_slots,
+                           const uint32_t* foff, const uint32_t* fgates,
+                           const uint32_t* wbridge, uint32_t nw,
+                           const uint8_t* init_b1, const uint8_t* init_drv_s8,
+                           EventFn c_cb, EventFn s_cb, BridgeOutFn b_cb) {
+    gates = g;
+    n_gates = ng;
+    resolv = r;
+    n_resolv = nr;
+    fan_off = foff;
+    fan_gates = fgates;
+    wire_bridge = wbridge;
+    n_wires = nw;
+    commit_cb = c_cb;
+    sweep_cb = s_cb;
+    bridge_out_cb = b_cb;
+
+    b1.assign(nw, BIT4_Z);
+    if (init_b1 && nw > 0) std::memcpy(b1.data(), init_b1, nw);
+
+    drv_s8.assign(total_drv_slots, 0);
+    if (init_drv_s8 && total_drv_slots > 0) std::memcpy(drv_s8.data(), init_drv_s8, total_drv_slots);
+
+    gstate.assign(ng, Gate1State{});
+    for (uint32_t i = 0; i < ng; ++i) {
+        const Gate1Desc& gd = gates[i];
+        if (gd.is_strength && gd.resolv_idx < 0) {
+            uint8_t cur_b = b1[gd.out_wire];
+            gstate[i].cur_s8 = (cur_b == BIT4_Z) ? 0x00 : make_scalar8(cur_b, gd.str0, gd.str1);
+        }
+    }
+
+    dirty_gates.clear();
+    dirty_gates.reserve(ng < 256 ? 256 : (ng > 4096 ? 4096 : ng));
+    sweep_queued = false;
+}
+
+static inline void fg1_apply_wire(FastGate1Engine& eng, void* sim, Scheduler& sched,
+                                  uint32_t w, uint8_t nv) {
+    if (eng.b1[w] == nv) return;
+    eng.b1[w] = nv;
+    uint32_t beg = eng.fan_off[w];
+    uint32_t end = eng.fan_off[w + 1];
+    if (beg < end) {
+        for (uint32_t i = beg; i < end; ++i) {
+            uint32_t gid = eng.fan_gates[i];
+            if (!eng.gstate[gid].dirty) {
+                eng.gstate[gid].dirty = 1;
+                eng.dirty_gates.push(gid);
+            }
+        }
+        if (!eng.sweep_queued) {
+            eng.sweep_queued = true;
+            sched.push_active(eng.sweep_cb);
+        }
+    }
+    uint32_t bid = eng.wire_bridge[w];
+    if (bid != UINT32_MAX && eng.bridge_out_cb) {
+        eng.bridge_out_cb(sim, bid, nv);
+    }
+}
+
+static inline void fg1_apply_commit(FastGate1Engine& eng, void* sim, Scheduler& sched,
+                                    const Gate1Desc& g, Gate1State& st, uint8_t val) {
+    if (g.resolv_idx >= 0) {
+        const Resolv1Desc& r = eng.resolv[g.resolv_idx];
+        eng.drv_s8[r.drv_off + g.drv_slot] = val;
+        uint8_t nb4 = fg1_resolve_val(r, eng.drv_s8.data());
+        fg1_apply_wire(eng, sim, sched, r.wire, nb4);
+    } else if (g.is_strength) {
+        st.cur_s8 = val;
+        fg1_apply_wire(eng, sim, sched, g.out_wire, scalar8_to_bit4(val));
+    } else {
+        fg1_apply_wire(eng, sim, sched, g.out_wire, val);
+    }
+}
+
+static inline void fg1_eval_gate(FastGate1Engine& eng, void* sim, Scheduler& sched, uint32_t gid) {
+    const Gate1Desc& g = eng.gates[gid];
+    Gate1State& st = eng.gstate[gid];
+    uint8_t nv = fg1_eval_gate_val(g, eng.b1.data());
+
+    if (g.resolv_idx >= 0) {
+        const Resolv1Desc& r = eng.resolv[g.resolv_idx];
+        if (nv == eng.drv_s8[r.drv_off + g.drv_slot]) {
+            st.gen++;
+            st.active = 0;
+            return;
+        }
+    } else if (g.is_strength) {
+        if (scalar8_to_bit4(nv) == eng.b1[g.out_wire]) {
+            st.gen++;
+            st.active = 0;
+            return;
+        }
+    } else {
+        if (nv == eng.b1[g.out_wire]) {
+            st.gen++;
+            st.active = 0;
+            return;
+        }
+    }
+
+    if (st.active && nv == st.pending) return;
+
+    uint64_t d;
+    if (g.is_uniform) {
+        d = g.d_rise;
+    } else {
+        uint8_t nb4 = g.is_strength ? scalar8_to_bit4(nv) : nv;
+        switch (nb4) {
+            case BIT4_1: d = g.d_rise; break;
+            case BIT4_0: d = g.d_fall; break;
+            case BIT4_Z: d = g.d_decay; break;
+            default: {
+                d = g.d_rise;
+                if (g.d_fall < d) d = g.d_fall;
+                if (g.d_decay < d) d = g.d_decay;
+                break;
+            }
+        }
+    }
+
+    if (d == 0) {
+        st.gen++;
+        st.active = 0;
+        fg1_apply_commit(eng, sim, sched, g, st, nv);
+        return;
+    }
+
+    uint32_t gen = ++st.gen;
+    st.pending = nv;
+    st.active = 1;
+    sched.schedule_at(d, eng.commit_cb, gid, gen, REG_ACTIVE);
+}
+
+void FastGate1Engine::sweep(void* sim, Scheduler& sched) {
+    sweep_queued = true;
+    while (!dirty_gates.empty()) {
+        uint32_t gid = dirty_gates.pop_val();
+        gstate[gid].dirty = 0;
+        fg1_eval_gate(*this, sim, sched, gid);
+    }
+    sweep_queued = false;
+}
+
+void FastGate1Engine::eval_all_init(void* sim, Scheduler& sched) {
+    for (uint32_t ri = 0; ri < n_resolv; ++ri) {
+        const Resolv1Desc& r = resolv[ri];
+        uint8_t nb4 = fg1_resolve_val(r, drv_s8.data());
+        b1[r.wire] = nb4;
+        uint32_t bid = wire_bridge[r.wire];
+        if (bid != UINT32_MAX && bridge_out_cb) {
+            bridge_out_cb(sim, bid, nb4);
+        }
+    }
+    for (uint32_t gid = 0; gid < n_gates; ++gid) {
+        fg1_eval_gate(*this, sim, sched, gid);
+    }
+}
+
+void FastGate1Engine::commit(void* sim, Scheduler& sched, uint32_t gid, uint32_t gen) {
+    Gate1State& st = gstate[gid];
+    if (gen != st.gen) return;
+    st.active = 0;
+    fg1_apply_commit(*this, sim, sched, gates[gid], st, st.pending);
+}
+
+// ---------------------------------------------------------------------------
+// Direct Postponed-Region VCD & LZ4 FST Waveform Dumper
+// ---------------------------------------------------------------------------
+static std::string make_vcd_id(uint32_t idx) {
+    uint32_t v = idx + 1;
+    char buf[12];
+    int n = 0;
+    while (v > 0 && n < 10) {
+        buf[n++] = char((v % 94U) + 33U);
+        v /= 94U;
+    }
+    buf[n] = '\0';
+    return std::string(buf);
+}
+
+void WaveDumper::parse_args(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        if (std::strcmp(a, "-fst") == 0 || std::strcmp(a, "-fst-speed") == 0) {
+            format = DumpFormat::FST_LZ4;
+        } else if (std::strcmp(a, "-fst-space") == 0 || std::strcmp(a, "-fst-space-speed") == 0) {
+            format = DumpFormat::FST_ZLIB;
+        } else if (std::strcmp(a, "-vcd") == 0) {
+            format = DumpFormat::VCD;
+        } else if (std::strcmp(a, "-none") == 0 || std::strcmp(a, "-vcd-none") == 0 ||
+                   std::strcmp(a, "-fst-none") == 0) {
+            format = DumpFormat::NONE;
+        } else if (a[0] == '+') {
+            plusargs.emplace_back(a + 1);
+        }
+    }
+}
+
+bool WaveDumper::test_plusargs(const char* prefix) const {
+    size_t len = std::strlen(prefix);
+    for (const auto& s : plusargs) {
+        if (s.compare(0, len, prefix) == 0) return true;
+    }
+    return false;
+}
+
+void WaveDumper::set_dumpfile(const char* path) {
+    if (file_path.empty()) file_path = path;
+}
+
+void WaveDumper::register_dumpvars(int level, int32_t root_scope) {
+    if (format == DumpFormat::NONE) return;
+    if (var_flags.size() < vars.size()) var_flags.resize(vars.size(), 0);
+
+    // Compute depth of each scope relative to root_scope (-1 means all scopes)
+    std::vector<int> depth(scopes.size(), -1);
+    if (root_scope < 0) {
+        for (size_t i = 0; i < scopes.size(); ++i) {
+            int d = 1;
+            int32_t p = scopes[i].parent;
+            while (p >= 0) { d++; p = scopes[p].parent; }
+            depth[i] = d;
+        }
+    } else if (size_t(root_scope) < scopes.size()) {
+        depth[root_scope] = 1;
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (size_t i = 0; i < scopes.size(); ++i) {
+                if (depth[i] < 0 && scopes[i].parent >= 0 && depth[scopes[i].parent] > 0) {
+                    depth[i] = depth[scopes[i].parent] + 1;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < vars.size(); ++i) {
+        int32_t sc = vars[i].scope_idx;
+        if (sc < 0 || size_t(sc) >= scopes.size()) continue;
+        int d = depth[sc];
+        if (d > 0 && (level == 0 || d <= level)) {
+            if (var_flags[i] == 0) var_flags[i] = 1;
+        }
+    }
+
+    initialized = true;
+    dumpvars_pending = true;
+}
+
+void WaveDumper::vcd_flush_buf() {
+    if (vcd_fp && vcd_pos > 0) {
+        std::fwrite(vcd_buf.data(), 1, vcd_pos, vcd_fp);
+        vcd_pos = 0;
+    }
+}
+
+void WaveDumper::vcd_write(const char* data, size_t len) {
+    if (!vcd_fp) return;
+    if (vcd_pos + len > vcd_buf.size()) {
+        vcd_flush_buf();
+        if (len >= vcd_buf.size()) {
+            std::fwrite(data, 1, len, vcd_fp);
+            return;
+        }
+    }
+    std::memcpy(vcd_buf.data() + vcd_pos, data, len);
+    vcd_pos += len;
+}
+
+void WaveDumper::vcd_putc(char c) {
+    if (!vcd_fp) return;
+    if (vcd_pos >= vcd_buf.size()) vcd_flush_buf();
+    vcd_buf[vcd_pos++] = c;
+}
+
+void WaveDumper::vcd_puts(const char* s) {
+    vcd_write(s, std::strlen(s));
+}
+
+static const char* vcd_scope_kind_str(uint8_t k) {
+    switch (k) {
+        case 1: return "task";
+        case 2: return "function";
+        case 3: return "begin";
+        case 4: return "fork";
+        default: return "module";
+    }
+}
+
+static const char* vcd_var_kind_str(uint8_t k) {
+    switch (k) {
+        case 1: return "reg";
+        case 2: return "integer";
+        case 3: return "real";
+        case 4: return "event";
+        default: return "wire";
+    }
+}
+
+static bool scope_has_dumped_vars(const std::vector<DumpScopeMeta>& scopes,
+                                  const std::vector<DumpVarMeta>& vars,
+                                  const std::vector<uint8_t>& var_flags,
+                                  int32_t sidx) {
+    for (size_t i = 0; i < vars.size(); ++i) {
+        if (vars[i].scope_idx == sidx && var_flags[i] != 0) return true;
+    }
+    for (size_t c = 0; c < scopes.size(); ++c) {
+        if (scopes[c].parent == sidx && scope_has_dumped_vars(scopes, vars, var_flags, int32_t(c))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void WaveDumper::emit_scope_tree_vcd(int32_t sidx) {
+    if (!scope_has_dumped_vars(scopes, vars, var_in_header, sidx)) return;
+    char line[512];
+    int n = std::snprintf(line, sizeof(line), "$scope %s %s $end\n",
+                          vcd_scope_kind_str(scopes[sidx].kind), scopes[sidx].name);
+    vcd_write(line, size_t(n));
+
+    for (size_t i = 0; i < vars.size(); ++i) {
+        if (vars[i].scope_idx != sidx || var_in_header[i] == 0) continue;
+        if (vars[i].width > 1) {
+            n = std::snprintf(line, sizeof(line), "$var %s %u %s %s [%d:%d] $end\n",
+                              vcd_var_kind_str(vars[i].kind), vars[i].width,
+                              vcd_ids[i].c_str(), vars[i].name, vars[i].msb, vars[i].lsb);
+        } else {
+            n = std::snprintf(line, sizeof(line), "$var %s %u %s %s $end\n",
+                              vcd_var_kind_str(vars[i].kind), vars[i].width,
+                              vcd_ids[i].c_str(), vars[i].name);
+        }
+        vcd_write(line, size_t(n));
+    }
+
+    for (size_t c = 0; c < scopes.size(); ++c) {
+        if (scopes[c].parent == sidx) emit_scope_tree_vcd(int32_t(c));
+    }
+    vcd_puts("$upscope $end\n");
+}
+
+#ifdef IVL_RT_HAVE_FST
+static enum fstScopeType fst_scope_kind(uint8_t k) {
+    switch (k) {
+        case 1: return FST_ST_VCD_TASK;
+        case 2: return FST_ST_VCD_FUNCTION;
+        case 3: return FST_ST_VCD_BEGIN;
+        case 4: return FST_ST_VCD_FORK;
+        default: return FST_ST_VCD_MODULE;
+    }
+}
+
+static enum fstVarType fst_var_kind(uint8_t k) {
+    switch (k) {
+        case 1: return FST_VT_VCD_REG;
+        case 2: return FST_VT_VCD_INTEGER;
+        case 3: return FST_VT_VCD_REAL;
+        case 4: return FST_VT_VCD_EVENT;
+        default: return FST_VT_VCD_WIRE;
+    }
+}
+
+void WaveDumper::emit_scope_tree_fst(int32_t sidx, std::vector<uint32_t>& group_fst_handle) {
+    if (!scope_has_dumped_vars(scopes, vars, var_in_header, sidx)) return;
+    fstWriterSetScope(fst_ctx, fst_scope_kind(scopes[sidx].kind), scopes[sidx].name, nullptr);
+    for (size_t i = 0; i < vars.size(); ++i) {
+        if (vars[i].scope_idx != sidx || var_in_header[i] == 0) continue;
+        char namebuf[512];
+        const char* vname = vars[i].name;
+        if (vars[i].width > 1) {
+            std::snprintf(namebuf, sizeof(namebuf), "%s [%d:%d]",
+                          vars[i].name, vars[i].msb, vars[i].lsb);
+            vname = namebuf;
+        }
+        size_t g = (vars[i].alias_of >= 0 && size_t(vars[i].alias_of) < vars.size())
+                       ? size_t(vars[i].alias_of) : i;
+        uint32_t alias_h = group_fst_handle[g];
+        uint32_t h = fstWriterCreateVar(fst_ctx, fst_var_kind(vars[i].kind),
+                                        FST_VD_IMPLICIT, vars[i].width, vname, alias_h);
+        fst_handles[i] = h;
+        if (alias_h == 0) {
+            group_fst_handle[g] = h;
+            var_flags[i] = 1;
+        } else {
+            var_flags[i] = 0;
+        }
+    }
+    for (size_t c = 0; c < scopes.size(); ++c) {
+        if (scopes[c].parent == sidx) emit_scope_tree_fst(int32_t(c), group_fst_handle);
+    }
+    fstWriterSetUpscope(fst_ctx);
+}
+#endif
+
+static constexpr std::array<uint64_t, 256> make_byte_to_ascii_msb() noexcept {
+    std::array<uint64_t, 256> tbl{};
+    for (uint32_t v = 0; v < 256; ++v) {
+        uint64_t packed = 0;
+        for (uint32_t k = 0; k < 8; ++k) {
+            uint64_t ch = ((v >> (7U - k)) & 1U) ? uint64_t('1') : uint64_t('0');
+            packed |= (ch << (k * 8U));
+        }
+        tbl[v] = packed;
+    }
+    return tbl;
+}
+
+static constexpr auto k_byte_to_ascii_msb = make_byte_to_ascii_msb();
+
+void WaveDumper::open_and_write_header(void* sim, uint64_t now) {
+    if (header_emitted || format == DumpFormat::NONE) return;
+    header_emitted = true;
+    dumpvars_pending = false;
+    var_in_header = var_flags;
+    fst_bytes_since_flush = 0;
+
+    if (file_path.empty()) {
+        file_path = (format == DumpFormat::VCD) ? "dump.vcd" : "dump.fst";
+    }
+
+    static const char* units_names[] = {"s", "ms", "us", "ns", "ps", "fs"};
+    int prec = time_precision;
+    unsigned scale = 1, udx = 0;
+    while (prec < 0 && udx < 5) { udx++; prec += 3; }
+    while (prec > 0) { scale *= 10; prec--; }
+
+    if (format == DumpFormat::VCD) {
+        vcd_fp = std::fopen(file_path.c_str(), "wb");
+        if (!vcd_fp) {
+            std::fprintf(stderr, "VCD Error: Unable to open %s for output.\n", file_path.c_str());
+            return;
+        }
+        vcd_buf.resize(1024 * 1024);
+        vcd_pos = 0;
+        std::printf("VCD info: dumpfile %s opened for output.\n", file_path.c_str());
+
+        vcd_ids.resize(vars.size());
+        std::vector<int32_t> group_primary(vars.size(), -1);
+        uint32_t id_seq = 0;
+        for (size_t i = 0; i < vars.size(); ++i) {
+            if (var_in_header[i] == 0) continue;
+            size_t g = (vars[i].alias_of >= 0 && size_t(vars[i].alias_of) < vars.size())
+                           ? size_t(vars[i].alias_of) : i;
+            if (group_primary[g] < 0) {
+                group_primary[g] = int32_t(i);
+                vcd_ids[i] = make_vcd_id(id_seq++);
+                var_flags[i] = 1;
+            } else {
+                vcd_ids[i] = vcd_ids[size_t(group_primary[g])];
+                var_flags[i] = 0;
+            }
+        }
+
+        std::time_t wt = std::time(nullptr);
+        char hdr[512];
+        int n = std::snprintf(hdr, sizeof(hdr),
+                              "$date\n\t%s$end\n$version\n\tIcarus Verilog\n$end\n"
+                              "$timescale\n\t%u%s\n$end\n",
+                              std::asctime(std::localtime(&wt)), scale, units_names[udx]);
+        vcd_write(hdr, size_t(n));
+
+        for (size_t s = 0; s < scopes.size(); ++s) {
+            if (scopes[s].parent < 0) emit_scope_tree_vcd(int32_t(s));
+        }
+        vcd_puts("$enddefinitions $end\n");
+        if (!dump_off) {
+            n = std::snprintf(hdr, sizeof(hdr), "#%llu\n$dumpvars\n",
+                              static_cast<unsigned long long>(now));
+            vcd_write(hdr, size_t(n));
+            for (size_t i = 0; i < vars.size(); ++i) {
+                if (var_flags[i] != 0) {
+                    var_flags[i] = 1;
+                    vars[i].emit_fn(sim, *this, uint32_t(i));
+                }
+            }
+            vcd_puts("$end\n");
+        }
+        dirty_list.clear();
+        last_time = now;
+    }
+#ifdef IVL_RT_HAVE_FST
+    else if (format == DumpFormat::FST_LZ4 || format == DumpFormat::FST_ZLIB) {
+        fst_ctx = fstWriterCreate(file_path.c_str(), 1);
+        if (!fst_ctx) {
+            std::fprintf(stderr, "FST Error: Unable to open %s for output.\n", file_path.c_str());
+            return;
+        }
+        std::printf("FST info: dumpfile %s opened for output.\n", file_path.c_str());
+        std::time_t wt = std::time(nullptr);
+        fstWriterSetDate(fst_ctx, std::asctime(std::localtime(&wt)));
+        fstWriterSetVersion(fst_ctx, "Icarus Verilog");
+        char ts[64];
+        std::snprintf(ts, sizeof(ts), "\t%u%s\n", scale, units_names[udx]);
+        fstWriterSetTimescaleFromString(fst_ctx, ts);
+        if (format == DumpFormat::FST_ZLIB) {
+            fstWriterSetPackType(fst_ctx, FST_WR_PT_ZLIB);
+            fstWriterSetRepackOnClose(fst_ctx, 1);
+        } else {
+            fstWriterSetPackType(fst_ctx, FST_WR_PT_LZ4);
+#ifdef FST_WRITER_PARALLEL
+            fstWriterSetParallelMode(fst_ctx, 1);
+#endif
+        }
+        fst_handles.assign(vars.size(), 0);
+        std::vector<uint32_t> group_fst_handle(vars.size(), 0);
+        for (size_t s = 0; s < scopes.size(); ++s) {
+            if (scopes[s].parent < 0) emit_scope_tree_fst(int32_t(s), group_fst_handle);
+        }
+        fstWriterEmitTimeChange(fst_ctx, now);
+        if (!dump_off) {
+            for (size_t i = 0; i < vars.size(); ++i) {
+                if (var_flags[i] != 0) {
+                    var_flags[i] = 1;
+                    vars[i].emit_fn(sim, *this, uint32_t(i));
+                }
+            }
+        }
+        dirty_list.clear();
+        last_time = now;
+    }
+#endif
+}
+
+void WaveDumper::flush_rosync(void* sim, uint64_t now) {
+    if (!initialized || format == DumpFormat::NONE) return;
+    if (dumpvars_pending && !header_emitted) {
+        open_and_write_header(sim, now);
+        return;
+    }
+    if (!header_emitted || dump_off || dirty_list.empty()) {
+        dirty_list.clear();
+        return;
+    }
+
+    if (now != last_time) {
+        if (format == DumpFormat::VCD && vcd_fp) {
+            char tbuf[32];
+            char* end = tbuf + sizeof(tbuf);
+            char* q = end;
+            *--q = '\n';
+            uint64_t tv = now;
+            do {
+                *--q = char('0' + (tv % 10ULL));
+                tv /= 10ULL;
+            } while (tv != 0);
+            *--q = '#';
+            vcd_write(q, size_t(end - q));
+        }
+#ifdef IVL_RT_HAVE_FST
+        else if (fst_ctx) {
+            if (format == DumpFormat::FST_LZ4 && fst_bytes_since_flush >= (4U << 20)) {
+                fstWriterFlushContext(fst_ctx);
+                fst_bytes_since_flush = 0;
+            }
+            fstWriterEmitTimeChange(fst_ctx, now);
+        }
+#endif
+        last_time = now;
+    }
+
+    for (uint32_t vid : dirty_list) {
+        var_flags[vid] = 1;
+        vars[vid].emit_fn(sim, *this, vid);
+    }
+    dirty_list.clear();
+}
+
+void WaveDumper::emit_vec4_words(uint32_t vid, uint32_t width, const uint64_t* a, const uint64_t* b) {
+    static constexpr char B4[4] = {'0', '1', 'z', 'x'};
+    char stack_buf[512];
+    std::string heap_buf;
+    char* p = stack_buf;
+    if (width + 4 > sizeof(stack_buf)) {
+        heap_buf.resize(width + 4);
+        p = heap_buf.data();
+    }
+
+    bool all_2state = true;
+    uint32_t nw = (width + 63U) >> 6;
+    for (uint32_t w = 0; w < nw; ++w) {
+        if (b[w] != 0) {
+            all_2state = false;
+            break;
+        }
+    }
+
+    if (all_2state) {
+        uint32_t out_idx = 0;
+        uint32_t rem = width & 7U;
+        for (uint32_t i = 0; i < rem; ++i) {
+            uint32_t bit = width - 1U - i;
+            p[out_idx++] = char('0' + ((a[bit >> 6] >> (bit & 63U)) & 1ULL));
+        }
+        for (uint32_t bit = width - rem; bit > 0; bit -= 8U) {
+            uint32_t lsb = bit - 8U;
+            uint8_t byte = uint8_t((a[lsb >> 6] >> (lsb & 63U)) & 0xFFU);
+            std::memcpy(p + out_idx, &k_byte_to_ascii_msb[byte], 8);
+            out_idx += 8U;
+        }
+    } else {
+        for (uint32_t i = 0; i < width; ++i) {
+            uint32_t bit = width - 1U - i;
+            uint32_t w = bit >> 6, sh = bit & 63U;
+            uint8_t v = uint8_t(((a[w] >> sh) & 1ULL) | (((b[w] >> sh) & 1ULL) << 1));
+            p[i] = B4[v];
+        }
+    }
+    p[width] = '\0';
+
+    if (format == DumpFormat::VCD && vcd_fp) {
+        const std::string& id = vcd_ids[vid];
+        if (width == 1) {
+            size_t need = 2 + id.size();
+            if (vcd_pos + need > vcd_buf.size()) vcd_flush_buf();
+            char* dst = vcd_buf.data() + vcd_pos;
+            dst[0] = p[0];
+            std::memcpy(dst + 1, id.data(), id.size());
+            dst[1 + id.size()] = '\n';
+            vcd_pos += need;
+        } else {
+            // Exact Icarus truncate_bitvec compression
+            const char* s = p;
+            char r = *s;
+            if (r != '1') {
+                s++;
+                for (;; ++s) {
+                    char l = r;
+                    r = *s;
+                    if (!r) { s -= 1; break; }
+                    if (l != r) {
+                        if (!(l == '0' && r == '1')) s -= 1;
+                        break;
+                    }
+                }
+            }
+            size_t blen = size_t((p + width) - s);
+            size_t need = blen + id.size() + 3;
+            if (vcd_pos + need > vcd_buf.size()) vcd_flush_buf();
+            if (need <= vcd_buf.size()) {
+                char* dst = vcd_buf.data() + vcd_pos;
+                *dst++ = 'b';
+                std::memcpy(dst, s, blen); dst += blen;
+                *dst++ = ' ';
+                std::memcpy(dst, id.data(), id.size()); dst += id.size();
+                *dst++ = '\n';
+                vcd_pos += need;
+            } else {
+                vcd_putc('b');
+                vcd_write(s, blen);
+                vcd_putc(' ');
+                vcd_write(id.data(), id.size());
+                vcd_putc('\n');
+            }
+        }
+    }
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) {
+        fstWriterEmitValueChange(fst_ctx, fst_handles[vid], p);
+        fst_bytes_since_flush += width + 12;
+    }
+#endif
+}
+
+void WaveDumper::emit_real(uint32_t vid, double val) {
+    if (format == DumpFormat::VCD && vcd_fp) {
+        char buf[64];
+        int n = std::snprintf(buf, sizeof(buf), "r%.16g %s\n", val, vcd_ids[vid].c_str());
+        vcd_write(buf, size_t(n));
+    }
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) {
+        fstWriterEmitValueChange(fst_ctx, fst_handles[vid], &val);
+        fst_bytes_since_flush += 20;
+    }
+#endif
+}
+
+void WaveDumper::set_dumpoff(void* sim, uint64_t now) {
+    (void)sim;
+    if (dump_off) return;
+    dump_off = true;
+    if (!header_emitted) return;
+    if (format == DumpFormat::VCD && vcd_fp) {
+        if (now != last_time) {
+            char tbuf[32];
+            int n = std::snprintf(tbuf, sizeof(tbuf), "#%llu\n", static_cast<unsigned long long>(now));
+            vcd_write(tbuf, size_t(n));
+            last_time = now;
+        }
+        vcd_puts("$dumpoff\n");
+        for (size_t i = 0; i < vars.size(); ++i) {
+            if (var_flags[i] == 0) continue;
+            if (vars[i].kind == 3) {
+                vcd_puts("rNaN ");
+                vcd_puts(vcd_ids[i].c_str());
+                vcd_putc('\n');
+            } else if (vars[i].width == 1) {
+                vcd_putc('x');
+                vcd_puts(vcd_ids[i].c_str());
+                vcd_putc('\n');
+            } else {
+                vcd_puts("bx ");
+                vcd_puts(vcd_ids[i].c_str());
+                vcd_putc('\n');
+            }
+        }
+        vcd_puts("$end\n");
+    }
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) {
+        fstWriterEmitTimeChange(fst_ctx, now);
+        fstWriterEmitDumpActive(fst_ctx, 0);
+        last_time = now;
+    }
+#endif
+}
+
+void WaveDumper::set_dumpon(void* sim, uint64_t now) {
+    if (!dump_off) return;
+    dump_off = false;
+    if (!header_emitted) return;
+    if (format == DumpFormat::VCD && vcd_fp) {
+        if (now != last_time) {
+            char tbuf[32];
+            int n = std::snprintf(tbuf, sizeof(tbuf), "#%llu\n", static_cast<unsigned long long>(now));
+            vcd_write(tbuf, size_t(n));
+            last_time = now;
+        }
+        vcd_puts("$dumpon\n");
+        for (size_t i = 0; i < vars.size(); ++i) {
+            if (var_flags[i] != 0) {
+                var_flags[i] = 1;
+                vars[i].emit_fn(sim, *this, uint32_t(i));
+            }
+        }
+        vcd_puts("$end\n");
+    }
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) {
+        fstWriterEmitTimeChange(fst_ctx, now);
+        fstWriterEmitDumpActive(fst_ctx, 1);
+        for (size_t i = 0; i < vars.size(); ++i) {
+            if (var_flags[i] != 0) {
+                var_flags[i] = 1;
+                vars[i].emit_fn(sim, *this, uint32_t(i));
+            }
+        }
+        last_time = now;
+    }
+#endif
+    dirty_list.clear();
+}
+
+void WaveDumper::dumpall(void* sim, uint64_t now) {
+    if (!header_emitted || dump_off) return;
+    if (format == DumpFormat::VCD && vcd_fp) {
+        if (now != last_time) {
+            char tbuf[32];
+            int n = std::snprintf(tbuf, sizeof(tbuf), "#%llu\n", static_cast<unsigned long long>(now));
+            vcd_write(tbuf, size_t(n));
+            last_time = now;
+        }
+        vcd_puts("$dumpall\n");
+        for (size_t i = 0; i < vars.size(); ++i) {
+            if (var_flags[i] != 0) {
+                var_flags[i] = 1;
+                vars[i].emit_fn(sim, *this, uint32_t(i));
+            }
+        }
+        vcd_puts("$end\n");
+    }
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) {
+        if (now != last_time) {
+            fstWriterEmitTimeChange(fst_ctx, now);
+            last_time = now;
+        }
+        for (size_t i = 0; i < vars.size(); ++i) {
+            if (var_flags[i] != 0) {
+                var_flags[i] = 1;
+                vars[i].emit_fn(sim, *this, uint32_t(i));
+            }
+        }
+    }
+#endif
+    dirty_list.clear();
+}
+
+void WaveDumper::dumpflush() {
+    if (format == DumpFormat::VCD && vcd_fp) {
+        vcd_flush_buf();
+        std::fflush(vcd_fp);
+    }
+#ifdef IVL_RT_HAVE_FST
+    else if (fst_ctx) {
+        fstWriterFlushContext(fst_ctx);
+    }
+#endif
+}
+
+void WaveDumper::close() {
+    if (vcd_fp) {
+        vcd_flush_buf();
+        std::fclose(vcd_fp);
+        vcd_fp = nullptr;
+    }
+#ifdef IVL_RT_HAVE_FST
+    if (fst_ctx) {
+        fstWriterClose(fst_ctx);
+        fst_ctx = nullptr;
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Formatting ($display / $write / $strobe / $monitor) & System Helpers
+// ---------------------------------------------------------------------------
+static uint8_t arg_get_bit(const FmtArg& arg, uint32_t idx) noexcept {
+    if (arg.kind == FmtArg::TIME) {
+        return (idx < 64 && ((arg.tval >> idx) & 1ULL)) ? BIT4_1 : BIT4_0;
+    }
+    if (arg.kind != FmtArg::VEC4 || !arg.a || !arg.b || idx >= arg.width) return BIT4_0;
+    uint32_t w = idx >> 6, sh = idx & 63;
+    return uint8_t(((arg.a[w] >> sh) & 1ULL) | (((arg.b[w] >> sh) & 1ULL) << 1));
+}
+
+static int calc_dec_size(uint32_t wid, bool is_signed) noexcept {
+    if (wid == 0) return 1;
+    // Exact match to vpi/sys_display.c calc_dec_size
+    uint32_t w = is_signed ? (wid - 1) : wid;
+    int r = int((uint64_t(w) * 146ULL + 484ULL) / 485ULL);
+    if (is_signed) r += 1;
+    return r;
+}
+
+static std::string format_vec4_bin(const FmtArg& arg) {
+    static constexpr char B4[4] = {'0', '1', 'z', 'x'};
+    std::string s(arg.width, '0');
+    for (uint32_t i = 0; i < arg.width; ++i) {
+        s[arg.width - 1 - i] = B4[arg_get_bit(arg, i)];
+    }
+    return s;
+}
+
+static std::string format_vec4_hex(const FmtArg& arg, bool upper) {
+    uint32_t ndig = (arg.width + 3) / 4;
+    if (ndig == 0) return "0";
+    std::string s(ndig, '0');
+    const char* hex = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    for (uint32_t d = 0; d < ndig; ++d) {
+        uint32_t base = d * 4;
+        uint32_t lim = std::min(4U, arg.width - base);
+        unsigned val = 0;
+        unsigned nx = 0, nz = 0;
+        for (uint32_t b = 0; b < lim; ++b) {
+            uint8_t bit = arg_get_bit(arg, base + b);
+            if (bit == BIT4_1) val |= (1U << b);
+            else if (bit == BIT4_X) nx++;
+            else if (bit == BIT4_Z) nz++;
+        }
+        char ch;
+        if (nx == lim) ch = 'x';
+        else if (nz == lim) ch = 'z';
+        else if (nx > 0) ch = 'X';
+        else if (nz > 0) ch = 'Z';
+        else ch = hex[val];
+        s[ndig - 1 - d] = ch;
+    }
+    return s;
+}
+
+static std::string format_vec4_oct(const FmtArg& arg) {
+    uint32_t ndig = (arg.width + 2) / 3;
+    if (ndig == 0) return "0";
+    std::string s(ndig, '0');
+    for (uint32_t d = 0; d < ndig; ++d) {
+        uint32_t base = d * 3;
+        uint32_t lim = std::min(3U, arg.width - base);
+        unsigned val = 0;
+        unsigned nx = 0, nz = 0;
+        for (uint32_t b = 0; b < lim; ++b) {
+            uint8_t bit = arg_get_bit(arg, base + b);
+            if (bit == BIT4_1) val |= (1U << b);
+            else if (bit == BIT4_X) nx++;
+            else if (bit == BIT4_Z) nz++;
+        }
+        char ch;
+        if (nx == lim) ch = 'x';
+        else if (nz == lim) ch = 'z';
+        else if (nx > 0) ch = 'X';
+        else if (nz > 0) ch = 'Z';
+        else ch = char('0' + val);
+        s[ndig - 1 - d] = ch;
+    }
+    return s;
+}
+
+static std::string format_vec4_dec(const FmtArg& arg) {
+    uint32_t nx = 0, nz = 0;
+    for (uint32_t i = 0; i < arg.width; ++i) {
+        uint8_t bit = arg_get_bit(arg, i);
+        if (bit == BIT4_X) nx++;
+        else if (bit == BIT4_Z) nz++;
+    }
+    if (nx == arg.width) return "x";
+    if (nz == arg.width) return "z";
+    if (nx > 0) return "X";
+    if (nz > 0) return "Z";
+
+    char buf[32];
+    if (arg.width <= 64) {
+        uint64_t mask = (arg.width == 64) ? ~0ULL : ((1ULL << arg.width) - 1ULL);
+        uint64_t v = arg.a[0] & mask;
+        if (arg.is_signed && (v & (1ULL << (arg.width - 1)))) {
+            if (arg.width < 64) v |= ~mask;
+            std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(static_cast<int64_t>(v)));
+        } else {
+            std::snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(v));
+        }
+        return std::string(buf);
+    }
+
+    // Wide >64-bit decimal conversion
+    uint32_t nw = (arg.width + 63) / 64;
+    std::vector<uint64_t> tmp(arg.a, arg.a + nw);
+    uint32_t top_bits = (arg.width % 64 == 0) ? 64 : (arg.width % 64);
+    uint64_t top_mask = (top_bits == 64) ? ~0ULL : ((1ULL << top_bits) - 1ULL);
+    tmp[nw - 1] &= top_mask;
+
+    __extension__ using u128 = unsigned __int128;
+    bool neg = arg.is_signed && ((tmp[nw - 1] & (1ULL << (top_bits - 1))) != 0);
+    if (neg) {
+        u128 carry = 1;
+        for (uint32_t i = 0; i < nw; ++i) {
+            uint64_t inv = ~tmp[i];
+            if (i + 1 == nw) inv &= top_mask;
+            u128 sum = u128(inv) + carry;
+            tmp[i] = uint64_t(sum);
+            carry = sum >> 64;
+        }
+        tmp[nw - 1] &= top_mask;
+    }
+
+    std::string digits;
+    for (;;) {
+        bool any = false;
+        uint64_t rem = 0;
+        for (int i = int(nw) - 1; i >= 0; --i) {
+            u128 cur = (u128(rem) << 64) | tmp[i];
+            tmp[i] = uint64_t(cur / 10);
+            rem = uint64_t(cur % 10);
+            if (tmp[i] != 0) any = true;
+        }
+        digits.push_back(char('0' + rem));
+        if (!any) break;
+    }
+    if (neg) digits.push_back('-');
+    std::reverse(digits.begin(), digits.end());
+    return digits;
+}
+
+static std::string format_vec4_str(const FmtArg& arg) {
+    uint32_t nbytes = (arg.width + 7) / 8;
+    std::string s;
+    s.reserve(nbytes);
+    for (int b = int(nbytes) - 1; b >= 0; --b) {
+        uint8_t ch = 0;
+        for (uint32_t bit = 0; bit < 8; ++bit) {
+            uint32_t idx = uint32_t(b) * 8 + bit;
+            if (idx < arg.width && arg_get_bit(arg, idx) == BIT4_1) ch |= uint8_t(1U << bit);
+        }
+        if (ch != 0) s.push_back(char(ch));
+    }
+    return s;
+}
+
+static uint64_t pow10_u64(int e) noexcept {
+    uint64_t r = 1;
+    while (e > 0) { r *= 10; --e; }
+    return r;
+}
+
+static void emit_padded(std::string& out, const std::string& val, int width, bool ljust, bool zero_pad) {
+    if (width <= 0 || int(val.size()) >= width) {
+        out.append(val);
+        return;
+    }
+    size_t pad = size_t(width - int(val.size()));
+    if (ljust) {
+        out.append(val);
+        out.append(pad, ' ');
+    } else if (zero_pad && !val.empty() && val[0] == '-') {
+        out.push_back('-');
+        out.append(pad, '0');
+        out.append(val.data() + 1, val.size() - 1);
+    } else {
+        out.append(pad, zero_pad ? '0' : ' ');
+        out.append(val);
+    }
+}
+
+void format_display(char default_fmt, bool newline, const char* scope_name,
+                    int scope_units, int design_prec,
+                    const FmtArg* args, size_t nargs) {
+    std::string out;
+    out.reserve(256);
+
+    size_t idx = 0;
+    while (idx < nargs) {
+        const FmtArg& cur = args[idx];
+        if (cur.kind == FmtArg::STR) {
+            const char* p = cur.sval;
+            ++idx;
+            while (*p) {
+                if (*p != '%') {
+                    out.push_back(*p++);
+                    continue;
+                }
+                ++p;
+                if (*p == '%') { out.push_back('%'); ++p; continue; }
+
+                bool ljust = false, ld_zero = false;
+                int width = -1, prec = -1;
+                if (*p == '-') { ljust = true; ++p; }
+                if (*p == '0') { ld_zero = true; ++p; }
+                if (std::isdigit(static_cast<unsigned char>(*p))) {
+                    width = 0;
+                    while (std::isdigit(static_cast<unsigned char>(*p))) {
+                        width = width * 10 + (*p - '0');
+                        ++p;
+                    }
+                }
+                if (*p == '.') {
+                    ++p;
+                    prec = 0;
+                    while (std::isdigit(static_cast<unsigned char>(*p))) {
+                        prec = prec * 10 + (*p - '0');
+                        ++p;
+                    }
+                }
+                char spec = *p ? *p++ : '\0';
+                char lspec = char(std::tolower(static_cast<unsigned char>(spec)));
+
+                if (lspec == 'm') {
+                    emit_padded(out, scope_name ? scope_name : "", width < 0 ? 0 : width, ljust, false);
+                    continue;
+                }
+                if (idx >= nargs) break;
+                const FmtArg& a = args[idx++];
+
+                if (lspec == 'd') {
+                    std::string s;
+                    int def_w = 0;
+                    if (a.kind == FmtArg::TIME) {
+                        char b[32];
+                        std::snprintf(b, sizeof(b), "%llu", static_cast<unsigned long long>(a.tval));
+                        s = b;
+                        def_w = 20;
+                    } else if (a.kind == FmtArg::REAL) {
+                        char b[64];
+                        std::snprintf(b, sizeof(b), "%.0f", a.dval);
+                        s = b;
+                    } else if (a.kind == FmtArg::STR) {
+                        s = a.sval;
+                    } else {
+                        s = format_vec4_dec(a);
+                        def_w = calc_dec_size(a.width, a.is_signed);
+                    }
+                    int w = (width >= 0) ? width : (ld_zero ? 0 : def_w);
+                    emit_padded(out, s, w, ljust, ld_zero && width >= 0);
+                } else if (lspec == 'h' || lspec == 'x') {
+                    std::string s = (a.kind == FmtArg::TIME)
+                        ? [&] {
+                              char b[32];
+                              std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(a.tval));
+                              return std::string(b);
+                          }()
+                        : format_vec4_hex(a, spec == 'X');
+                    if (ld_zero && width < 0) {
+                        size_t pos = 0;
+                        while (pos + 1 < s.size() && s[pos] == '0') ++pos;
+                        s = s.substr(pos);
+                    }
+                    int w = (width >= 0) ? width : 0;
+                    emit_padded(out, s, w, ljust, ld_zero);
+                } else if (lspec == 'b') {
+                    std::string s = format_vec4_bin(a);
+                    if (ld_zero && width < 0) {
+                        size_t pos = 0;
+                        while (pos + 1 < s.size() && s[pos] == '0') ++pos;
+                        s = s.substr(pos);
+                    }
+                    int w = (width >= 0) ? width : 0;
+                    emit_padded(out, s, w, ljust, ld_zero);
+                } else if (lspec == 'o') {
+                    std::string s = format_vec4_oct(a);
+                    if (ld_zero && width < 0) {
+                        size_t pos = 0;
+                        while (pos + 1 < s.size() && s[pos] == '0') ++pos;
+                        s = s.substr(pos);
+                    }
+                    int w = (width >= 0) ? width : 0;
+                    emit_padded(out, s, w, ljust, ld_zero);
+                } else if (lspec == 't') {
+                    uint64_t tv = 0;
+                    if (a.kind == FmtArg::TIME) tv = a.tval;
+                    else if (a.kind == FmtArg::VEC4) tv = a.a[0];
+                    else if (a.kind == FmtArg::REAL) tv = uint64_t(std::llround(a.dval));
+                    int diff = scope_units - design_prec;
+                    if (diff > 0) tv *= pow10_u64(diff);
+                    char b[32];
+                    std::snprintf(b, sizeof(b), "%llu", static_cast<unsigned long long>(tv));
+                    int w = (width >= 0) ? width : (ld_zero ? 0 : 20);
+                    emit_padded(out, b, w, ljust, ld_zero && width >= 0);
+                } else if (lspec == 's') {
+                    std::string s = (a.kind == FmtArg::STR) ? std::string(a.sval) : format_vec4_str(a);
+                    int def_w = (a.kind == FmtArg::VEC4) ? int((a.width + 7) / 8) : int(s.size());
+                    int w = (width >= 0) ? width : (ld_zero ? 0 : def_w);
+                    emit_padded(out, s, w, ljust, false);
+                } else if (lspec == 'c') {
+                    char ch = (a.kind == FmtArg::VEC4) ? char(a.a[0] & 0xFFU) : '\0';
+                    out.push_back(ch);
+                } else if (lspec == 'f' || lspec == 'e' || lspec == 'g') {
+                    double dv = 0.0;
+                    if (a.kind == FmtArg::REAL) dv = a.dval;
+                    else if (a.kind == FmtArg::TIME) dv = double(a.tval);
+                    else if (a.kind == FmtArg::VEC4 && a.a) {
+                        if (a.is_signed && a.width <= 64) {
+                            uint64_t m = (a.width == 64) ? ~0ULL : ((1ULL << a.width) - 1ULL);
+                            uint64_t v = a.a[0] & m;
+                            if (a.width < 64 && (v & (1ULL << (a.width - 1)))) v |= ~m;
+                            dv = double(static_cast<int64_t>(v));
+                        } else {
+                            dv = double(a.a[0]);
+                        }
+                    }
+                    char fbuf[32], vbuf[128];
+                    if (width >= 0 && prec >= 0) std::snprintf(fbuf, sizeof(fbuf), "%%%s%d.%d%c", ljust ? "-" : "", width, prec, spec);
+                    else if (width >= 0) std::snprintf(fbuf, sizeof(fbuf), "%%%s%d%c", ljust ? "-" : "", width, spec);
+                    else if (prec >= 0) std::snprintf(fbuf, sizeof(fbuf), "%%.%d%c", prec, spec);
+                    else std::snprintf(fbuf, sizeof(fbuf), "%%%c", spec);
+                    std::snprintf(vbuf, sizeof(vbuf), fbuf, dv);
+                    out.append(vbuf);
+                }
+            }
+        } else {
+            ++idx;
+            if (cur.kind == FmtArg::REAL) {
+                char b[64];
+                std::snprintf(b, sizeof(b), "%#g", cur.dval);
+                out.append(b);
+            } else if (cur.kind == FmtArg::TIME) {
+                char b[32];
+                std::snprintf(b, sizeof(b), "%20llu", static_cast<unsigned long long>(cur.tval));
+                out.append(b);
+            } else {
+                if (default_fmt == 'h') out.append(format_vec4_hex(cur, false));
+                else if (default_fmt == 'b') out.append(format_vec4_bin(cur));
+                else if (default_fmt == 'o') out.append(format_vec4_oct(cur));
+                else {
+                    std::string s = format_vec4_dec(cur);
+                    emit_padded(out, s, calc_dec_size(cur.width, cur.is_signed), false, false);
+                }
+            }
+        }
+    }
+
+    if (newline) out.push_back('\n');
+    std::fwrite(out.data(), 1, out.size(), stdout);
+}
+
+uint64_t scale_time_u64(uint64_t now, int scope_units, int design_prec) noexcept {
+    int diff = scope_units - design_prec;
+    if (diff <= 0) return now;
+    uint64_t scale = pow10_u64(diff);
+    return (now + scale / 2) / scale;
+}
+
+double scale_time_real(uint64_t now, int scope_units, int design_prec) noexcept {
+    int diff = scope_units - design_prec;
+    if (diff <= 0) return double(now);
+    return double(now) / double(pow10_u64(diff));
+}
+
+// IEEE 1364-2005 Annex A $random PRNG
+static int32_t g_random_seed = 0;
+int32_t verilog_random(int32_t* seed) noexcept {
+    int32_t& s = seed ? *seed : g_random_seed;
+    // Standard 32-bit LCG matching Icarus vpi/sys_random.c
+    s = int32_t(uint32_t(s) * 69069U + 1U);
+    return s;
+}
+
+static uint32_t g_urandom_state = 0x12345678U;
+uint32_t verilog_urandom() noexcept {
+    uint32_t x = g_urandom_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g_urandom_state = x;
+    return x;
+}
+
+uint32_t verilog_clog2(const uint64_t* a, const uint64_t* b, uint32_t width) noexcept {
+    uint32_t nw = (width + 63) / 64;
+    for (uint32_t i = 0; i < nw; ++i) {
+        if (b[i] != 0) return 0;
+    }
+    // Find highest set bit in (val - 1)
+    std::vector<uint64_t> v(a, a + nw);
+    bool nonzero = false;
+    for (uint32_t i = 0; i < nw; ++i) if (v[i]) nonzero = true;
+    if (!nonzero) return 0;
+    // Subtract 1
+    for (uint32_t i = 0; i < nw; ++i) {
+        if (v[i] > 0) { v[i] -= 1; break; }
+        v[i] = ~0ULL;
+    }
+    for (int i = int(nw) - 1; i >= 0; --i) {
+        if (v[i] != 0) return uint32_t(i) * 64 + (64U - uint32_t(__builtin_clzll(v[i])));
+    }
+    return 0;
+}
+
+} // namespace ivl_rt
