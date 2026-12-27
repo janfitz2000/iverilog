@@ -2051,6 +2051,7 @@ struct FmtArg {
     const char* sval;
     uint64_t tval;
     uint8_t s8 = 0;
+    const uint8_t* s8v = nullptr;  // per-bit strengths of a vector net
 };
 
 template <unsigned W>
@@ -2076,6 +2077,9 @@ inline FmtArg make_time_arg(uint64_t t) noexcept {
 inline FmtArg make_stime_arg(uint64_t t) noexcept {
     return {FmtArg::STIME, 32, false, nullptr, nullptr, 0.0, nullptr, uint32_t(t), 0};
 }
+inline FmtArg make_strength_vec_arg(const uint8_t* s, uint32_t width) noexcept {
+    return {FmtArg::STRENGTH, width, false, nullptr, nullptr, 0.0, nullptr, 0, 0, s};
+}
 inline FmtArg make_strength_arg(uint8_t s8) noexcept {
     return {FmtArg::STRENGTH, 1, false, nullptr, nullptr, 0.0, nullptr, 0, s8};
 }
@@ -2085,7 +2089,9 @@ void set_timeformat(int units, int prec, const char* suff, int width) noexcept;
 
 void format_display(char default_fmt, bool newline, const char* scope_name,
                     int scope_units, int scope_prec, int design_prec,
+                    const char* task, const char* file, unsigned line,
                     const FmtArg* args, size_t nargs);
+void warn_unhandled_case(const char* file, unsigned line, uint64_t now, const char* scope) noexcept;
 
 uint64_t scale_time_u64(uint64_t now, int scope_units, int design_prec) noexcept;
 double scale_time_real(uint64_t now, int scope_units, int design_prec) noexcept;

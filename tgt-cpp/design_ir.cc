@@ -580,6 +580,30 @@ void DesignIR::prescan_expr(ivl_expr_t ex) {
     }
 }
 
+std::vector<char> fmt_arg_specs(ivl_statement_t st) {
+    unsigned np = ivl_stmt_parm_count(st);
+    std::vector<char> specs(np, 0);
+    unsigned idx = 0;
+    while (idx < np) {
+        ivl_expr_t p = ivl_stmt_parm(st, idx++);
+        if (!p || ivl_expr_type(p) != IVL_EX_STRING) continue;
+        std::string fs = unescape_ivl_string(ivl_expr_string(p));
+        for (size_t k = 0; k < fs.size(); ++k) {
+            if (fs[k] != '%') continue;
+            ++k;
+            // Same grammar as parse_spec() in the runtime.
+            while (k < fs.size() && (fs[k] == '-' || fs[k] == '+')) ++k;
+            while (k < fs.size() && std::isdigit(static_cast<unsigned char>(fs[k]))) ++k;
+            if (k < fs.size() && fs[k] == '.') ++k;
+            while (k < fs.size() && std::isdigit(static_cast<unsigned char>(fs[k]))) ++k;
+            if (k >= fs.size() || !fs[k]) break;
+            char sp = char(std::tolower(static_cast<unsigned char>(fs[k])));
+            if (std::strchr("bohxcdefgstuvzp", sp) && idx < np) specs[idx++] = sp;
+        }
+    }
+    return specs;
+}
+
 static bool fmt_string_has_v(const std::string& s) {
     for (size_t i = 0; i < s.size(); ++i) {
         if (s[i] != '%') continue;
@@ -737,6 +761,18 @@ void DesignIR::prescan_stmt(ivl_statement_t st, int32_t scope_id) {
                 if (is_fmt_task && !has_v && pi && ivl_expr_type(pi) == IVL_EX_STRING) {
                     if (fmt_string_has_v(unescape_ivl_string(ivl_expr_string(pi)))) {
                         has_v = true;
+                    }
+                }
+            }
+            if (is_fmt_task) {
+                std::vector<char> specs = fmt_arg_specs(st);
+                for (unsigned i = 0; i < nparms; ++i) {
+                    ivl_expr_t pi = ivl_stmt_parm(st, i);
+                    bool real = pi && ivl_expr_value(pi) == IVL_VT_REAL;
+                    if (specs[i] == 'p' || (real && (specs[i] == 'u' || specs[i] == 'z'))) {
+                        sorry_msg(*this, ivl_stmt_file(st), ivl_stmt_lineno(st),
+                                  "%p and %u/%z of a real value are not supported in tgt-cpp yet");
+                        return;
                     }
                 }
             }

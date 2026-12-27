@@ -236,6 +236,8 @@ bool stmt_can_suspend(ivl_statement_t st, const DesignIR& ir);
 std::string escape_c_string(const char* s);
 std::string escape_c_string_len(const std::string& s);
 std::string unescape_ivl_string(const char* s);
+// For each parameter of a format task, the lowercase conversion that consumes it, or 0.
+std::vector<char> fmt_arg_specs(ivl_statement_t st);
 
 } // namespace tgt_cpp
 
